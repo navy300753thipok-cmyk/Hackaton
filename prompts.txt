@@ -3,34 +3,54 @@
 # เกณฑ์ความมั่นใจตั้งใน script.py
 
 [bottle_broken_large]     # ขวด: ปากขวดแตก บิ่นเป็นชิ้นใหญ่
-broken large on a bottle
+broken glass rim on a dark bottle
+shattered glass opening on a dark bottle
 
 [bottle_broken_small]     # ขวด: ปากขวดบิ่นเล็กน้อย
-broken small on a bottle
+chipped glass rim on a dark bottle
+small crack on glass rim of a dark bottle
 
 [bottle_contamination]    # ขวด: มีสิ่งปนเปื้อนในขวด
-contamination on a bottle
+foreign object inside a dark bottle opening
+debris inside a dark bottle opening
 
 [hazelnut_crack]          # เฮเซลนัท: เปลือกเฮเซลนัทแตกร้าว
 crack on a hazelnut
+a cracked hazelnut shell
+a broken open hazelnut
 
 [hazelnut_cut]            # เฮเซลนัท: เปลือกมีรอยบากหรือรอยตัด
 cut on a hazelnut
+a thin slit on a nut
+a linear scratch on brown shell
 
 [hazelnut_hole]           # เฮเซลนัท: เปลือกมีรูเจาะ
 hole on a hazelnut
+a small dark hole
+a round hole in a nut
 
 [hazelnut_print]          # เฮเซลนัท: มีรอยหมึกพิมพ์บนเปลือก
 print on a hazelnut
+white letters printed on shell
+white stamped text
+white code on hazelnut
+stenciled white characters
 
 [metal_nut_bent]          # น็อตโลหะ: ขาของน็อตงอ
-bent on a metal nut
+bent metal tip
+dented metal edge
+damaged metal corner
 
 [metal_nut_color]         # น็อตโลหะ: มีสีเปื้อนบนน็อต
-color on a metal nut
+ink stain on metal
+red marker on metal
+blue ink on metal
 
 [metal_nut_flip]          # น็อตโลหะ: น็อตวางคว่ำผิดด้าน (กรอบคลุมทั้งชิ้น)
-flip on a metal nut
+a metal nut
+an upside down metal nut
 
 [metal_nut_scratch]       # น็อตโลหะ: รอยขีดข่วนบนน็อต
-scratch on a metal nut
+a scratch on metal
+scratched metal surface
+bright scratch lines on metal
