@@ -3,7 +3,7 @@ import cv2
 
 # เกณฑ์ความมั่นใจของแต่ละแบบ (0 ถึง 1) — กรอบที่คะแนนต่ำกว่านี้ถูกตัดทิ้ง
 THRESHOLD = {
-    "bottle_broken_large":  0.28,
+    "bottle_broken_large":  0.03,
     "bottle_broken_small":  0.015,
     "bottle_contamination": 0.035,
     "hazelnut_crack":       0.042,
@@ -34,7 +34,7 @@ SIZE_RANGE = {
 
 MAX_PER_LABEL = {
     "bottle_broken_large":  1,
-    "bottle_broken_small":  1,
+    "bottle_broken_small":  2,
     "bottle_contamination": 1,
     "hazelnut_crack":       1,
     "hazelnut_cut":         2,
@@ -225,29 +225,57 @@ def _analyze_bottle(image, gray):
     in_p90 = np.percentile(diff_in, 90, axis=0)
     max_in_p90 = float(in_p90.max())
 
-    # 3) Pixel-level SO(2) symmetry residual inside bottle interior (rn < 0.65)
-    n_bins = 70
+    # 3) Pixel-level SO(2) symmetry residual inside bottle interior (rn < 0.65) and rim [0.34..0.76]
+    n_bins = 80
     r_idx = np.clip((rn * 100.0).astype(np.int32), 0, n_bins)
     med_g = np.zeros(n_bins + 1, dtype=np.float32)
     for b in range(n_bins):
         m = (r_idx == b)
         if m.any():
             med_g[b] = np.median(g_med[m])
-    sym_inner = np.abs(g_med - med_g[r_idx])
+    sym_full = np.abs(g_med - med_g[r_idx])
+    sym_inner = sym_full.copy()
     sym_inner[rn >= 0.65] = 0.0
+    sym_rim_mask = (sym_full > 25.0) & (rn >= 0.34) & (rn <= 0.76)
+    tot_rim_anom = int(sym_rim_mask.sum())
+
+    # 4) Amber neck-ring continuity (rn in [0.62..0.78]):
+    #    broken_small chips stay on the inner lip leaving the outer amber ring intact,
+    #    whereas broken_large fractures cut clean through the outer amber wall (>= 30 deg).
+    rb_med = cv2.medianBlur(image[:, :, 0].astype(np.float32) - image[:, :, 2].astype(np.float32), 5)
+    r_amb = np.linspace(0.62, 0.78, 24) * rad
+    py_a = np.clip(np.round(cy + np.outer(r_amb, np.sin(angles))).astype(int), 0, h - 1)
+    px_a = np.clip(np.round(cx + np.outer(r_amb, np.cos(angles))).astype(int), 0, w - 1)
+    ray_amb = rb_med[py_a, px_a].max(axis=0)
+    med_amb = float(np.median(ray_amb))
+    amb_miss = ray_amb < max(22.0, 0.40 * med_amb)
+    amb_n_miss = int(amb_miss.sum())
+    amb_max_run, cur_run = 0, 0
+    for v in np.concatenate([amb_miss, amb_miss]):
+        cur_run = cur_run + 1 if v else 0
+        if cur_run > amb_max_run:
+            amb_max_run = cur_run
+    amb_max_run = min(amb_max_run, 72)
 
     # Any non-OK circular symmetry anomaly (bottle_ok max: max_p90<=39.9, max_in_p90<=19.1, n_mean12<=3)
     any_rim_anom = (max_in_p90 >= 19.3) or (max_p90 >= 41.0)
     # Severe shattered glass rim (distinguishes broken_large even if glass dust falls into hole)
     severe_rim = (max_p90 >= 65.0) and (n_mean12 >= 5) and (n_p90_35 >= 3)
+    # Full-wall break cutting clean through outer amber ring (>= 30 deg contiguous break)
+    full_wall_break = severe_rim and (amb_n_miss >= 10) and (amb_max_run >= 6)
+    localized_wall_break = full_wall_break and (amb_n_miss < 18) and (amb_max_run < 11)
 
     return {
         "cx": cx, "cy": cy, "rad": rad,
         "hole": hole, "core": core, "rim_glint": rim_glint,
         "sym_inner": sym_inner,
+        "sym_rim_mask": sym_rim_mask,
+        "tot_rim_anom": tot_rim_anom,
         "core_contam": core_contam,
         "any_rim_anom": any_rim_anom,
         "severe_rim": severe_rim,
+        "full_wall_break": full_wall_break,
+        "localized_wall_break": localized_wall_break,
         "max_p90": max_p90,
         "max_in_p90": max_in_p90,
         "dev_p90": dev_p90,
@@ -338,6 +366,7 @@ def my_filter(image, detections):
     contam_cands = []
     bs_cands = []
     bl_cands = []
+    bl_loc_cands = []
     for d in detections:
         x1, y1, x2, y2 = d["box"]
         size = (x2 - x1) * (y2 - y1) / (w * h)
@@ -498,10 +527,13 @@ def my_filter(image, detections):
             local_in90 = max(float(bot["in_p90"][(ang_idx + k) % 72]) for k in (-2, -1, 0, 1, 2))
 
             if lbl == "bottle_broken_large":
-                # ปากแตกใหญ่: ความไม่สมมาตรรุนแรง (max_p90>=65, nM12>=5, nP35>=3) + คะแนนนำ localized broken_small ชัดเจน
-                if not bot["severe_rim"] or glint_px < 100 or (d["score"] - bs_local_max) < 0.18:
+                # ปากแตกใหญ่: ทะลุวงแหวนอำพันด้านนอก (>=30 องศา) + คะแนนภาพรวมนำ localized broken_small ชัดเจน
+                if not bot["full_wall_break"] or glint_px < 100:
                     continue
-                bl_cands.append((d["score"], d))
+                if d["score"] >= 0.28 and (d["score"] - bs_local_max) >= 0.18:
+                    bl_cands.append((d["score"], d))
+                elif 0.07 <= size <= 0.35 and brn >= 0.25 and d["score"] >= 0.03:
+                    bl_loc_cands.append((d["score"], d))
                 continue
             elif lbl == "bottle_contamination":
                 # สิ่งปนเปื้อนในขวด: (1) ช่องกลางขวดขุ่น/เปลี่ยนสีชัดเจน หรือ (2) วัตถุแปลกปลอม/เส้นใยบนผนังด้านใน (ไม่แตกใหญ่)
@@ -521,21 +553,101 @@ def my_filter(image, detections):
                     continue
                 if glint_px < 60 and local_p90 < 30.0 and local_in90 < 19.3:
                     continue
-                bs_cands.append((d["score"], ang_idx, d))
+                bs_cands.append((d["score"], size, brn, d))
                 continue
         keep.append(d)
 
     # รวมผลของหมวดขวดอย่างมีลำดับชั้นตามฟิสิกส์ (ไม่ซ้อนทับกันมั่ว)
-    if is_bottle:
+    if is_bottle and bot is not None:
         if bl_cands:
-            bl_cands.sort(key=lambda x: x[0], reverse=True)
-            keep.append(bl_cands[0][1])
+            if bot["localized_wall_break"] and bl_loc_cands:
+                bl_loc_cands.sort(key=lambda x: x[0], reverse=True)
+                keep.append(bl_loc_cands[0][1])
+            else:
+                bl_cands.sort(key=lambda x: x[0], reverse=True)
+                keep.append(bl_cands[0][1])
         elif contam_cands:
             contam_cands.sort(key=lambda x: x[0], reverse=True)
             keep.append(contam_cands[0][1])
         elif bs_cands:
             bs_cands.sort(key=lambda x: x[0], reverse=True)
-            keep.append(bs_cands[0][2])
+            primary_bs = bs_cands[0][3]
+            # หากรอยบิ่นเป็นเสี้ยวโค้งกว้างมาก (tot_rim_anom >= 18500) แต่กรอบคะแนนสูงสุดจับแค่จุดสะท้อนแสงเล็กๆ
+            # ให้เลือกกรอบที่ครอบจุดสะท้อนนั้นไว้ (>=85%) และเก็บพิกเซลความผิดปกติบนปากขวดได้เพิ่มขึ้น >=10%
+            if bot["tot_rim_anom"] >= 18500 and len(bs_cands) > 1:
+                pb = primary_bs["box"]
+                p_area = max(1.0, (pb[2] - pb[0]) * (pb[3] - pb[1]))
+                px1, py1, px2, py2 = max(0, int(round(pb[0]))), max(0, int(round(pb[1]))), min(w, int(round(pb[2]))), min(h, int(round(pb[3])))
+                p_rec = float(bot["sym_rim_mask"][py1:py2, px1:px2].sum()) / max(1, bot["tot_rim_anom"])
+                best_rec, best_big = p_rec, None
+                for _, c_sz, c_brn, cd in bs_cands[1:]:
+                    if c_sz >= 0.08 and c_brn >= 0.30:
+                        cb = cd["box"]
+                        c_area = max(1.0, (cb[2] - cb[0]) * (cb[3] - cb[1]))
+                        if c_area > 2.0 * p_area and _containment(pb, cb) >= 0.85:
+                            cx1, cy1, cx2, cy2 = max(0, int(round(cb[0]))), max(0, int(round(cb[1]))), min(w, int(round(cb[2]))), min(h, int(round(cb[3])))
+                            c_rec = float(bot["sym_rim_mask"][cy1:cy2, cx1:cx2].sum()) / max(1, bot["tot_rim_anom"])
+                            if c_rec >= p_rec + 0.10 and c_rec > best_rec:
+                                best_rec, best_big = c_rec, cd
+                if best_big is not None:
+                    primary_bs = best_big
+            keep.append(primary_bs)
+
+            # ตรวจหารอยร้าวเส้นเล็กแนวรัศมีที่ 2 บนวงแหวนอำพันซึ่งแยกขาดจากรอยบิ่นหลัก (edgeDist >= 0.40 * rad)
+            # ใช้ Polar Tangential Gradient (|dI/dθ| vs |dI/dr|) และ Dark Notch ขวางวงแหวนอำพัน
+            pb = primary_bs["box"]
+            cx_b, cy_b, rad_b = bot["cx"], bot["cy"], bot["rad"]
+            sec_candidates = []
+            for d in detections:
+                if d["label"] != "bottle_broken_small" or d["score"] < 0.020:
+                    continue
+                b = d["box"]
+                sz_s = (b[2] - b[0]) * (b[3] - b[1]) / (w * h)
+                if sz_s < 0.0005 or sz_s > 0.004:
+                    continue
+                bcx_s, bcy_s = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+                brn_s = float(np.hypot(bcx_s - cx_b, bcy_s - cy_b) / (rad_b + 1e-6))
+                if brn_s < 0.65 or brn_s > 0.80:
+                    continue
+                dx_e = max(0.0, max(pb[0] - b[2], b[0] - pb[2]))
+                dy_e = max(0.0, max(pb[1] - b[3], b[1] - pb[3]))
+                if float(np.hypot(dx_e, dy_e)) / (rad_b + 1e-6) < 0.40:
+                    continue
+                sec_candidates.append((brn_s, bcx_s, bcy_s, d))
+            if sec_candidates:
+                gf = gray.astype(np.float32)
+                gx_b = cv2.Sobel(gf, cv2.CV_32F, 1, 0, ksize=3)
+                gy_b = cv2.Sobel(gf, cv2.CV_32F, 0, 1, ksize=3)
+                yy_b, xx_b = np.mgrid[:h, :w]
+                dy_b, dx_b = yy_b - cy_b, xx_b - cx_b
+                rr_b = np.hypot(dx_b, dy_b) + 1e-6
+                g_tan = np.abs((-dy_b / rr_b) * gx_b + (dx_b / rr_b) * gy_b)
+                g_rad = np.abs((dx_b / rr_b) * gx_b + (dy_b / rr_b) * gy_b)
+                r_ch_b = image[:, :, 0].astype(np.float32)
+                d_angs = np.linspace(-0.25, 0.25, 41)
+                valid_sec = []
+                for brn_s, bcx_s, bcy_s, d in sec_candidates:
+                    sx1, sy1 = max(0, int(round(d["box"][0]))), max(0, int(round(d["box"][1])))
+                    sx2, sy2 = min(w, int(round(d["box"][2]))), min(h, int(round(d["box"][3])))
+                    if sx2 <= sx1 or sy2 <= sy1:
+                        continue
+                    tan95 = float(np.percentile(g_tan[sy1:sy2, sx1:sx2], 95))
+                    rad95 = float(np.percentile(g_rad[sy1:sy2, sx1:sx2], 95))
+                    if tan95 < 70.0 or (tan95 / (rad95 + 1.0)) < 0.85:
+                        continue
+                    ang_s = float(np.arctan2(bcy_s - cy_b, bcx_s - cx_b))
+                    rs_s = np.linspace(max(0.50, brn_s - 0.05), min(0.85, brn_s + 0.05), 11) * rad_b
+                    pys = np.clip(np.round(cy_b + np.outer(rs_s, np.sin(ang_s + d_angs))).astype(int), 0, h - 1)
+                    pxs = np.clip(np.round(cx_b + np.outer(rs_s, np.cos(ang_s + d_angs))).astype(int), 0, w - 1)
+                    prof = r_ch_b[pys, pxs]
+                    flank = np.median(np.concatenate([prof[:, :12], prof[:, -12:]], axis=1), axis=1)
+                    dark_notch = float((flank - prof[:, 16:25].min(axis=1)).max())
+                    bright_spk = float((prof[:, 16:25].max(axis=1) - flank).max())
+                    if dark_notch >= 70.0 and bright_spk <= 55.0:
+                        valid_sec.append((d["score"], d))
+                if valid_sec:
+                    valid_sec.sort(key=lambda x: x[0], reverse=True)
+                    keep.append(valid_sec[0][1])
 
     if print_cands:
         print_cands.sort(key=lambda x: x[0], reverse=True)
