@@ -18,6 +18,8 @@ debris inside a dark bottle opening
 crack on a hazelnut
 a cracked hazelnut shell
 a broken open hazelnut
+fractured hazelnut
+broken open nut shell
 
 [hazelnut_cut]            # เฮเซลนัท: เปลือกมีรอยบากหรือรอยตัด
 cut on a hazelnut

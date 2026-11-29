@@ -6,14 +6,14 @@ THRESHOLD = {
     "bottle_broken_large":  0.28,
     "bottle_broken_small":  0.015,
     "bottle_contamination": 0.035,
-    "hazelnut_crack":       0.055,
+    "hazelnut_crack":       0.042,
     "hazelnut_cut":         0.10,
     "hazelnut_hole":        0.06,
     "hazelnut_print":       0.005,
     "metal_nut_bent":       0.11,
     "metal_nut_color":      0.06,
     "metal_nut_flip":       0.01,
-    "metal_nut_scratch":    0.028,
+    "metal_nut_scratch":    0.032,
 }
 
 
@@ -107,6 +107,19 @@ def _analyze_metal_nut(image, gray):
     filled = np.zeros_like(mask)
     if cnts:
         cv2.drawContours(filled, [max(cnts, key=cv2.contourArea)], -1, 1, -1)
+
+    # ใช้จุดศูนย์กลางของ "รูกลมตรงกลางน็อต" เป็นแกนหมุน C4 เพราะรูกลางไม่เบี้ยวแม้ขาน็อตด้านนอกจะงอหนัก!
+    hole_mask = ((filled > 0) & (mask == 0)).astype(np.uint8)
+    hc, _ = cv2.findContours(hole_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if hc:
+        best_h = max(hc, key=cv2.contourArea)
+        if cv2.contourArea(best_h) > 0.01 * h * w:
+            M_h = cv2.moments(best_h)
+            if M_h["m00"] > 0:
+                cx = float(M_h["m10"] / M_h["m00"])
+                cy = float(M_h["m01"] / M_h["m00"])
+                dist = np.hypot(yy - cy, xx - cx) / min(h, w)
+
     interior = (cv2.erode(filled, np.ones((15, 15), np.uint8)) > 0) & (dist > 0.19)
 
     r_ch = image[:, :, 0].astype(np.float32)
@@ -129,15 +142,16 @@ def _analyze_metal_nut(image, gray):
         med_sat, med_gr = 0.0, 0.0
     scraped_mask = eroded_fg & ((med_gr - gr_tint) > 5.0) & ((med_sat - sat) > 10.0) & (gray > 70)
 
-    # C4 4-fold rotational self-symmetry (90/180/270 deg around nut centroid):
-    # Use filled outer contour so interior dark ink stains do not create false bent-prong asymmetry.
+    # C4 4-fold rotational self-symmetry (90/180/270 deg around inner hole center):
+    # Use mean across 4 rotations (>= 0.45) instead of median > 0.5 so BOTH 1-bent-prong (0.75)
+    # AND 2-bent-prong (0.50) nuts are detected without tie-break erasure!
     m_f = filled.astype(np.float32)
     rot_m = [m_f]
     for ang in (90, 180, 270):
         M = cv2.getRotationMatrix2D((cx, cy), ang, 1.0)
         rot_m.append(cv2.warpAffine(m_f, M, (w, h), flags=cv2.INTER_NEAREST, borderValue=0))
-    med_m = np.median(np.stack(rot_m, axis=0), axis=0)
-    shape_asym = np.abs(m_f - med_m) > 0.5
+    mean_m = np.mean(np.stack(rot_m, axis=0), axis=0)
+    shape_asym = np.abs(m_f - mean_m) >= 0.45
 
     return {
         "flipped": flipped,
@@ -358,7 +372,7 @@ def my_filter(image, detections):
             bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
             br = float(np.hypot(bcx - nut["cx"], bcy - nut["cy"]) / min(h, w))
             sh_px = int(nut["shape_asym"][iy1:iy2, ix1:ix2].sum())
-            if br < 0.32 or sh_px < 450 or (sh_px / area) < 0.08:
+            if br < 0.32 or sh_px < 1200 or (sh_px / area) < 0.13:
                 continue
         elif lbl == "metal_nut_scratch" and nut is not None:
             bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
@@ -384,7 +398,7 @@ def my_filter(image, detections):
                 if scr_fr < 0.11 or gr_drop < 7.5 or sat_drop < 13.0:
                     continue
             else:
-                if scr_fr < 0.25 or gr_drop < 9.0 or sat_drop < 15.0:
+                if scr_fr < 0.30 or gr_drop < 9.0 or sat_drop < 15.0:
                     continue
         elif is_hazelnut and hz is not None:
             if lbl == "hazelnut_print":
@@ -469,7 +483,7 @@ def my_filter(image, detections):
                 continue
             elif lbl == "hazelnut_crack":
                 # เปลือกแตก: อยู่บนตัวเมล็ด (nov สูง) มีขอบรอยแตกคมชัดและเงาแตกลึก (ตัดเปลือกเรียบปกติ)
-                if nov < 0.88 or g95 < 54.0 or gmn < 16.0 or min_in > 26 or aspect > 2.2:
+                if nov < 0.88 or g95 < 54.0 or gmn < 16.0 or min_in > 26 or aspect > 1.85:
                     continue
         elif is_bottle and bot is not None:
             bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
@@ -601,15 +615,19 @@ def my_filter(image, detections):
         if max_sc_score >= 0.135:
             keep = [d for d in keep if not (d["label"] == "metal_nut_bent" and d["score"] < 0.13)]
 
-        # ถ้ามีขางอ > 1 กรอบ กรอบที่ 2 ต้องมีสมมาตร C4 พังชัดเจน (shPx >= 1000)
+        # ถ้ามีขางอ > 1 กรอบ กรอบที่ 2 ต้องอยู่คนละขา (ห่างกัน >= 45 องศา) และมีสมมาตร C4 พังชัดเจน (shPx >= 1000)
         bents = [d for d in keep if d["label"] == "metal_nut_bent"]
         if len(bents) > 1 and nut is not None:
             bents.sort(key=lambda d: d["score"], reverse=True)
+            b0 = bents[0]["box"]
+            ang0 = float(np.degrees(np.arctan2((b0[1] + b0[3]) / 2.0 - nut["cy"], (b0[0] + b0[2]) / 2.0 - nut["cx"])) % 360.0)
             valid_bents = [bents[0]]
             for d in bents[1:]:
                 bx1, by1, bx2, by2 = [int(round(v)) for v in d["box"]]
+                ang_d = float(np.degrees(np.arctan2((by1 + by2) / 2.0 - nut["cy"], (bx1 + bx2) / 2.0 - nut["cx"])) % 360.0)
+                ang_sep = min(abs(ang_d - ang0), 360.0 - abs(ang_d - ang0))
                 sh2 = int(nut["shape_asym"][max(0, by1):min(h, by2), max(0, bx1):min(w, bx2)].sum())
-                if sh2 >= 1000:
+                if ang_sep >= 45.0 and sh2 >= 1000:
                     valid_bents.append(d)
             keep = [d for d in keep if d["label"] != "metal_nut_bent"] + valid_bents
 
@@ -620,17 +638,35 @@ def my_filter(image, detections):
                 if not (d["label"] == "metal_nut_scratch" and any(iou(d["box"], s["box"]) > 0.35 for s in strong_mn))
             ]
 
-        # ลดกรอบใหญ่ที่ครอบทับกรอบรอยขีดย่อยที่ตรวจเจอชัดเจนแล้ว (กันกรอบรวมร่าง)
+        # ลดกรอบซ้ำซ้อนภายใน metal_nut_scratch แบบ 2 ขั้น:
+        # ขั้น 1: ตัดกรอบรวมร่างขนาดใหญ่มาก (> 0.18) ที่ครอบทับกรอบรอยขีดย่อย >= 70%
+        # ขั้น 2: ตัดกรอบย่อยคะแนนต่ำมาก (< 0.65x) ที่ซ้อนอยู่ในกรอบรอยขีดหลัก >= 70%
         sc_list = [d for d in keep if d["label"] == "metal_nut_scratch"]
         if len(sc_list) > 1:
             non_sc = [d for d in keep if d["label"] != "metal_nut_scratch"]
-            sc_dedup = []
-            # เรียงจากกรอบเล็กไปใหญ่: เก็บรอยขีดแต่ละเส้นไว้ แล้วตัดเฉพาะกรอบใหญ่ที่ครอบคลุมกรอบย่อย >= 70%
-            for d in sorted(sc_list, key=lambda x: (x["box"][2] - x["box"][0]) * (x["box"][3] - x["box"][1])):
-                da = max(1.0, (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]))
-                if any(_containment(d["box"], k["box"]) >= 0.70 and da > 1.8 * max(1.0, (k["box"][2] - k["box"][0]) * (k["box"][3] - k["box"][1])) for k in sc_dedup):
-                    continue
-                sc_dedup.append(d)
+            drop1 = set()
+            for i_a, a in enumerate(sc_list):
+                aa = max(1.0, (a["box"][2] - a["box"][0]) * (a["box"][3] - a["box"][1]))
+                if aa / (w * h) > 0.18:
+                    for i_b, b in enumerate(sc_list):
+                        if i_a == i_b:
+                            continue
+                        ba = max(1.0, (b["box"][2] - b["box"][0]) * (b["box"][3] - b["box"][1]))
+                        if ba < 0.55 * aa and _containment(a["box"], b["box"]) >= 0.70:
+                            drop1.add(i_a)
+                            break
+            sc_mid = [d for idx_s, d in enumerate(sc_list) if idx_s not in drop1]
+            drop2 = set()
+            for i_a, a in enumerate(sc_mid):
+                aa = max(1.0, (a["box"][2] - a["box"][0]) * (a["box"][3] - a["box"][1]))
+                for i_b, b in enumerate(sc_mid):
+                    if i_a == i_b:
+                        continue
+                    ba = max(1.0, (b["box"][2] - b["box"][0]) * (b["box"][3] - b["box"][1]))
+                    if aa < 0.55 * ba and a["score"] < b["score"] * 0.65 and _containment(a["box"], b["box"]) >= 0.70:
+                        drop2.add(i_a)
+                        break
+            sc_dedup = [d for idx_s, d in enumerate(sc_mid) if idx_s not in drop2]
             keep = non_sc + sc_dedup
 
     if is_bottle and any(d["label"] in ("bottle_broken_large", "bottle_contamination") for d in keep):
