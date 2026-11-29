@@ -1,0 +1,36 @@
+# คำค้นภาษาอังกฤษ บรรทัดละแบบ ใต้ [ชื่อแบบ]
+# ขึ้นต้นด้วย -  = "ไม่ใช่สิ่งนี้"    ·    หลัง # = หมายเหตุ ไม่ถูกใช้
+# เกณฑ์ความมั่นใจตั้งใน script.py
+
+[bottle_broken_large]     # ขวด: ปากขวดแตก บิ่นเป็นชิ้นใหญ่
+broken large on a bottle
+
+[bottle_broken_small]     # ขวด: ปากขวดบิ่นเล็กน้อย
+broken small on a bottle
+
+[bottle_contamination]    # ขวด: มีสิ่งปนเปื้อนในขวด
+contamination on a bottle
+
+[hazelnut_crack]          # เฮเซลนัท: เปลือกเฮเซลนัทแตกร้าว
+crack on a hazelnut
+
+[hazelnut_cut]            # เฮเซลนัท: เปลือกมีรอยบากหรือรอยตัด
+cut on a hazelnut
+
+[hazelnut_hole]           # เฮเซลนัท: เปลือกมีรูเจาะ
+hole on a hazelnut
+
+[hazelnut_print]          # เฮเซลนัท: มีรอยหมึกพิมพ์บนเปลือก
+print on a hazelnut
+
+[metal_nut_bent]          # น็อตโลหะ: ขาของน็อตงอ
+bent on a metal nut
+
+[metal_nut_color]         # น็อตโลหะ: มีสีเปื้อนบนน็อต
+color on a metal nut
+
+[metal_nut_flip]          # น็อตโลหะ: น็อตวางคว่ำผิดด้าน (กรอบคลุมทั้งชิ้น)
+flip on a metal nut
+
+[metal_nut_scratch]       # น็อตโลหะ: รอยขีดข่วนบนน็อต
+scratch on a metal nut

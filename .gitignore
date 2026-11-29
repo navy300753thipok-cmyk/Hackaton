@@ -1,0 +1,14 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Downloaded dataset, model caches, and upstream reference
+data/
+cache/
+upstream/
+*.zip
+*.pt
+siitec_round1_train/
+siitec_autosave.json
