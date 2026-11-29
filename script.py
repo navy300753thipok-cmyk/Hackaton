@@ -404,10 +404,6 @@ def my_filter(image, detections):
             if br < 0.32 or sh_px < 1200 or (sh_px / area) < 0.13:
                 continue
         elif lbl == "metal_nut_scratch" and nut is not None:
-            # หากตำแหน่งเดียวกัน OWLv2 มั่นใจสูงมากว่าเป็นขางอ/พับ (>=0.22 และสูงกว่ารอยขีด >=1.5 เท่า) ไม่ใช่รอยขีดข่วนผิวเรียบ
-            bent_same = max((b["score"] for b in detections if b["label"] == "metal_nut_bent" and iou(b["box"], d["box"]) > 0.50), default=0.0)
-            if bent_same >= 0.22 and bent_same > 1.5 * d["score"]:
-                continue
             bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
             br = float(np.hypot(bcx - nut["cx"], bcy - nut["cy"]) / min(h, w))
             fg_ov = float(nut["nut_mask"][iy1:iy2, ix1:ix2].sum()) / area
@@ -726,10 +722,10 @@ def my_filter(image, detections):
 
     # ลดกรอบซ้ำข้ามคลาสบนน็อตโลหะ: หากจุดเดียวกันเป็นขางอหรือสีเปื้อนแล้ว ไม่ทักซ้ำเป็นรอยขีดข่วน
     if is_metal_nut and not nut_flipped:
-        # หากภาพนี้มีรอยขีดข่วนคะแนนสูงมาก (>=0.135) อยู่แล้ว ให้ตัดขางอที่คะแนนต่ำกว่ากรอบรอยขีดหลักทิ้ง
+        # หากภาพนี้มีรอยขีดข่วนหลักคะแนนสูงมาก (>=0.135) อยู่แล้ว ให้ตัดขางอคะแนนปานกลาง (<0.22) ที่ไปทักขอบรอยเจียร/รอยขีดทิ้ง
         max_sc_score = max((d["score"] for d in keep if d["label"] == "metal_nut_scratch"), default=0.0)
         if max_sc_score >= 0.135:
-            keep = [d for d in keep if not (d["label"] == "metal_nut_bent" and d["score"] < max_sc_score)]
+            keep = [d for d in keep if not (d["label"] == "metal_nut_bent" and d["score"] < 0.22)]
 
         # ถ้ามีขางอ > 1 กรอบ กรอบที่ 2 ต้องอยู่คนละขา (ห่างกัน >= 45 องศา) และมีสมมาตร C4 พังชัดเจน (shPx >= 1000)
         bents = [d for d in keep if d["label"] == "metal_nut_bent"]
@@ -747,11 +743,55 @@ def my_filter(image, detections):
                     valid_bents.append(d)
             keep = [d for d in keep if d["label"] != "metal_nut_bent"] + valid_bents
 
+        # หากยังไม่พบขางอด้านนอกและไม่มีสีเปื้อน/รอยขีดหลัก ตรวจจับกรณี "ขาพับเข้าด้านใน" (inward-folded prong):
+        # แผ่นเหล็กที่พับซ้อนทับลงบนตัวน็อตจะมีพื้นที่เนื้อโลหะแน่นมาก (fg>=0.85) ขอบพับ 3 มิติคม (grad98>=150)
+        # คะแนน OWLv2 สูง (>=0.20, ขนาดแผ่นพับ >=0.025) และซ้อนอยู่ในกรอบขาที่เสียสมมาตร C4 (shPx>=1500)
+        if nut is not None and not any(d["label"] in ("metal_nut_bent", "metal_nut_color") for d in keep):
+            b_all = [d for d in detections if d["label"] == "metal_nut_bent"]
+            flap_cands = []
+            for d in b_all:
+                if d["score"] < 0.20:
+                    continue
+                fx1, fy1, fx2, fy2 = d["box"]
+                fsz = (fx2 - fx1) * (fy2 - fy1) / (w * h)
+                if 0.025 <= fsz <= 0.08:
+                    ix1, iy1 = max(0, int(round(fx1))), max(0, int(round(fy1)))
+                    ix2, iy2 = min(w, int(round(fx2))), min(h, int(round(fy2)))
+                    f_area = max(1, (ix2 - ix1) * (iy2 - iy1))
+                    if float(nut["nut_mask"][iy1:iy2, ix1:ix2].sum()) / f_area >= 0.85:
+                        flap_cands.append(d)
+            if flap_cands:
+                gx_b = cv2.Sobel(gray.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
+                gy_b = cv2.Sobel(gray.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
+                grad_b = np.hypot(gx_b, gy_b)
+                folded_prongs = []
+                for fd in flap_cands:
+                    fx1, fy1 = max(0, int(round(fd["box"][0]))), max(0, int(round(fd["box"][1])))
+                    fx2, fy2 = min(w, int(round(fd["box"][2]))), min(h, int(round(fd["box"][3])))
+                    f_in = nut["eroded_fg"][fy1:fy2, fx1:fx2]
+                    if int(f_in.sum()) < 50:
+                        continue
+                    if float(np.percentile(grad_b[fy1:fy2, fx1:fx2][f_in], 98)) < 150.0:
+                        continue
+                    for pd in b_all:
+                        if pd is fd or pd["score"] < 0.05:
+                            continue
+                        px1, py1, px2, py2 = pd["box"]
+                        psz = (px2 - px1) * (py2 - py1) / (w * h)
+                        if 0.08 <= psz <= 0.25 and _containment(fd["box"], pd["box"]) >= 0.75:
+                            pix1, piy1 = max(0, int(round(px1))), max(0, int(round(py1)))
+                            pix2, piy2 = min(w, int(round(px2))), min(h, int(round(py2)))
+                            if int(nut["shape_asym"][piy1:piy2, pix1:pix2].sum()) >= 1500:
+                                folded_prongs.append((fd["score"], pd))
+                if folded_prongs:
+                    folded_prongs.sort(key=lambda x: x[0], reverse=True)
+                    keep.append(folded_prongs[0][1])
+
         strong_mn = [d for d in keep if d["label"] in ("metal_nut_bent", "metal_nut_color")]
         if strong_mn:
             keep = [
                 d for d in keep
-                if not (d["label"] == "metal_nut_scratch" and any(iou(d["box"], s["box"]) > 0.35 for s in strong_mn))
+                if not (d["label"] == "metal_nut_scratch" and any(iou(d["box"], s["box"]) > 0.35 or _containment(d["box"], s["box"]) >= 0.70 for s in strong_mn))
             ]
 
         # หากน็อตชิ้นนี้มีรอยขีดข่วนหลักที่ยืนยันแล้วอย่างน้อย 1 จุด ตรวจหารอยขีดเส้นเล็กขนานกัน (fine linear scratches)
