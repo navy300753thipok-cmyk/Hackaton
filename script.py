@@ -3,7 +3,7 @@ import cv2
 
 # เกณฑ์ความมั่นใจของแต่ละแบบ (0 ถึง 1) — กรอบที่คะแนนต่ำกว่านี้ถูกตัดทิ้ง
 THRESHOLD = {
-    "bottle_broken_large":  0.275,
+    "bottle_broken_large":  0.22,
     "bottle_broken_small":  0.015,
     "bottle_contamination": 0.035,
     "hazelnut_crack":       0.055,
@@ -11,7 +11,7 @@ THRESHOLD = {
     "hazelnut_hole":        0.50,
     "hazelnut_print":       0.005,
     "metal_nut_bent":       0.10,
-    "metal_nut_color":      0.04,
+    "metal_nut_color":      0.06,
     "metal_nut_flip":       0.01,
     "metal_nut_scratch":    0.042,
 }
@@ -184,11 +184,19 @@ def _analyze_bottle(image, gray):
     anom_sectors = int((dev > 12.0).sum())
     max_dev = float(dev.max())
 
+    # Inner circular lip integrity (rn in [0.38..0.58]): intact bottles have 0 anomalous sectors!
+    radii_in = np.linspace(0.38, 0.58, 20) * rad
+    py_in = np.clip(np.round(cy + np.outer(radii_in, np.sin(angles))).astype(int), 0, h - 1)
+    px_in = np.clip(np.round(cx + np.outer(radii_in, np.cos(angles))).astype(int), 0, w - 1)
+    polar_in = gray[py_in, px_in].astype(np.float32)
+    dev_in = np.abs(polar_in - np.median(polar_in, axis=1, keepdims=True)).mean(axis=0)
+    inner_hot = int((dev_in > 10.0).sum())
+
     return {
         "cx": cx, "cy": cy, "rad": rad,
         "hole": hole, "rim_glint": rim_glint,
         "hole_contam": hole_contam,
-        "rim_broken": max_dev > 24.0,
+        "rim_broken": (max_dev > 24.0) and (inner_hot >= 2),
         "anom_sectors": anom_sectors,
         "dev": dev,
     }
@@ -222,6 +230,8 @@ def _analyze_hazelnut(image, gray):
         "filled": filled > 0,
         "interior": interior,
         "dark_in": dark_in,
+        "gx": gx,
+        "gy": gy,
         "grad": grad,
     }
 
@@ -247,9 +257,19 @@ def my_filter(image, detections):
     bot = _analyze_bottle(image, gray) if is_bottle else None
     hz = _analyze_hazelnut(image, gray) if is_hazelnut else None
 
+    # สำหรับขวด: หาคะแนนสูงสุดของ localized broken_small เพื่อใช้เทียบ relative margin กับ broken_large
+    bs_local_max = 0.0
+    if is_bottle:
+        for d in detections:
+            if d["label"] == "bottle_broken_small":
+                bx1, by1, bx2, by2 = d["box"]
+                bsz = (bx2 - bx1) * (by2 - by1) / (w * h)
+                if SIZE_RANGE["bottle_broken_small"][0] <= bsz <= SIZE_RANGE["bottle_broken_small"][1]:
+                    if d["score"] > bs_local_max:
+                        bs_local_max = d["score"]
+
     keep = []
     print_cands = []
-    contam_cands = []
     for d in detections:
         x1, y1, x2, y2 = d["box"]
         size = (x2 - x1) * (y2 - y1) / (w * h)
@@ -299,8 +319,13 @@ def my_filter(image, detections):
             scr_fr = float(nut["scraped_mask"][iy1:iy2, ix1:ix2].sum()) / fg_cnt
             gr_drop = nut["med_gr"] - float(np.percentile(nut["gr_tint"][iy1:iy2, ix1:ix2][fg_in], 15))
             sat_drop = nut["med_sat"] - float(np.percentile(nut["sat"][iy1:iy2, ix1:ix2][fg_in], 15))
-            if scr_fr < 0.08 or gr_drop < 5.5 or sat_drop < 10.5:
-                continue
+            if d["score"] >= 0.055:
+                if scr_fr < 0.08 or gr_drop < 5.5 or sat_drop < 10.5:
+                    continue
+            else:
+                # คะแนน OWLv2 ปานกลาง (0.042-0.055): ต้องเห็นร่องรอยสีเคลือบหลุดชัดเจนกว่าปกติ
+                if scr_fr < 0.11 or gr_drop < 7.5 or sat_drop < 13.0:
+                    continue
         elif is_hazelnut and hz is not None:
             if lbl == "hazelnut_print":
                 wpx = int(hz["white_mask"][iy1:iy2, ix1:ix2].sum())
@@ -320,7 +345,16 @@ def my_filter(image, detections):
 
             if lbl == "hazelnut_cut":
                 # รอยบาก/รอยตัด: คมชัด (g95 สูง) เผยเนื้อในเปลือกสว่าง ไม่ใช่หลุมดำ/ฐานมืด (dfrac ต่ำ)
+                # และมีทิศทางเส้นชัดเจนตาม 2D Structure Tensor Coherence (แยกออกจากขั้วเมล็ดหยาบ/รูกลม)
                 if dfrac > 0.03 or g95 < 58.0 or size > 0.23:
+                    continue
+                cgx = hz["gx"][iy1:iy2, ix1:ix2]
+                cgy = hz["gy"][iy1:iy2, ix1:ix2]
+                jxx = float((cgx * cgx).mean())
+                jyy = float((cgy * cgy).mean())
+                jxy = float((cgx * cgy).mean())
+                coherence = float(np.hypot(jxx - jyy, 2.0 * jxy) / (jxx + jyy + 1e-6))
+                if coherence < 0.235:
                     continue
             elif lbl == "hazelnut_hole":
                 # รูเจาะ: ทรงค่อนข้างกลม (aspect <= 1.65) มีความมืดลึกข้างในและขอบคม
@@ -328,7 +362,7 @@ def my_filter(image, detections):
                     continue
             elif lbl == "hazelnut_crack":
                 # เปลือกแตก: อยู่บนตัวเมล็ด (nov สูง) มีขอบรอยแตกคมชัดและเงาแตกลึก (ตัดเปลือกเรียบปกติ)
-                if nov < 0.88 or g95 < 54.0 or gmn < 17.5 or min_in > 26 or aspect > 2.2:
+                if nov < 0.88 or g95 < 54.0 or gmn < 16.0 or min_in > 26 or aspect > 2.2:
                     continue
         elif is_bottle and bot is not None:
             bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
@@ -346,7 +380,8 @@ def my_filter(image, detections):
             elif lbl == "bottle_broken_large":
                 if bot["hole_contam"] or not bot["rim_broken"]:
                     continue
-                if bot["anom_sectors"] < 9 or glint_px < 120:
+                # ปากแตกใหญ่: ไม่สมมาตรหลายมุม + มีประกายรอยแตก + คะแนนนำ localized broken_small ชัดเจน (>= 0.21)
+                if bot["anom_sectors"] < 8 or glint_px < 100 or (d["score"] - bs_local_max) < 0.21:
                     continue
             elif lbl == "bottle_broken_small":
                 if bot["hole_contam"] or not bot["rim_broken"]:
@@ -379,7 +414,13 @@ def my_filter(image, detections):
                         cx1, cy1, cx2, cy2 = c_box["box"]
                         cw, ch = max(1.0, cx2 - cx1), max(1.0, cy2 - cy1)
                         c_asp = max(cw, ch) / min(cw, ch)
-                        return iou(d["box"], c_box["box"]) > 0.45 and (c_box["score"] > d["score"] or c_asp >= 1.8)
+                        # ตรวจสอบทั้ง IoU และสัดส่วนการซ้อนทับในกรอบเล็ก (containment)
+                        dx1, dy1, dx2, dy2 = d["box"]
+                        iw = max(0.0, min(dx2, cx2) - max(dx1, cx1))
+                        ih = max(0.0, min(dy2, cy2) - max(dy1, cy1))
+                        min_a = max(1.0, min((dx2 - dx1) * (dy2 - dy1), cw * ch))
+                        ov = max(iou(d["box"], c_box["box"]), (iw * ih) / min_a)
+                        return ov > 0.45 and (c_box["score"] > d["score"] or c_asp >= 1.8)
                     if any(_cut_beats(c_box) for c_box in cuts):
                         continue
                 elif d["label"] == "hazelnut_cut":
@@ -420,21 +461,72 @@ def my_filter(image, detections):
     return final[:MAX_BOXES]
 
 
+DRAW_COLORS = {
+    "bottle_broken_large":  (255, 90, 70),
+    "bottle_broken_small":  (255, 165, 50),
+    "bottle_contamination": (195, 110, 255),
+    "hazelnut_crack":       (255, 120, 55),
+    "hazelnut_cut":         (0, 220, 195),
+    "hazelnut_hole":        (240, 240, 255),
+    "hazelnut_print":       (150, 165, 255),
+    "metal_nut_bent":       (255, 80, 155),
+    "metal_nut_color":      (55, 200, 255),
+    "metal_nut_flip":       (255, 215, 45),
+    "metal_nut_scratch":    (120, 245, 120),
+}
+
+
 def my_draw(image, found, answers):
-    """วาดผลลัพธ์ด้วย OpenCV แล้วคืนภาพ (RGB)
+    """วาดผลลัพธ์สไตล์เครื่อง QC โรงงาน (OK/NG badge + ป้ายชื่อ + แถบสรุปด้านล่าง)
     found : กรอบที่เก็บไว้    answers : คำตอบ (มีเฉพาะชุดฝึก)
     """
     img = image.copy()
-    t = max(2, img.shape[0] // 300)                  # ความหนาเส้นตามขนาดภาพ
-    for a in answers:                                # คำตอบ: เส้นขาวทับเส้นเขียว
+    h, w = img.shape[:2]
+    t = max(2, h // 300)
+    F = cv2.FONT_HERSHEY_SIMPLEX
+
+    # 1) กรอบเฉลย (ชุดฝึก): เส้นขาวบาง + เส้นเขียว
+    for a in answers:
         x1, y1, x2, y2 = map(int, a["box"])
         cv2.rectangle(img, (x1, y1), (x2, y2), (255, 255, 255), t + 2)
         cv2.rectangle(img, (x1, y1), (x2, y2), (40, 200, 120), t)
-    for d in found:                                  # ที่หาเจอ: กรอบส้ม + ชื่อ + คะแนน
+
+    # 2) กรอบที่ OWLv2 + my_filter คัดไว้ พร้อมป้ายชื่อและคะแนน
+    for d in found:
         x1, y1, x2, y2 = map(int, d["box"])
-        color = (255, 140, 0)                        # (R, G, B)
+        color = DRAW_COLORS.get(d["label"], (255, 140, 0))
         cv2.rectangle(img, (x1, y1), (x2, y2), color, t + 1)
-        text = d["label"].split("_")[-1] + f' {d["score"]:.2f}'
-        cv2.putText(img, text, (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX,
-                    t / 3, color, max(1, t // 2), cv2.LINE_AA)
+        short_lbl = d["label"].replace("bottle_", "").replace("hazelnut_", "").replace("metal_nut_", "")
+        text = f'{short_lbl} {d["score"]:.2f}'
+        fs = max(0.55, t / 3.2)
+        (tw, th), _ = cv2.getTextSize(text, F, fs, 2)
+        ty = max(th + 10, y1)
+        tx = min(max(0, x1), max(0, w - tw - 10))
+        cv2.rectangle(img, (tx, ty - th - 10), (tx + tw + 10, ty), color, -1)
+        cv2.putText(img, text, (tx + 5, ty - 5), F, fs, (15, 15, 15), 2, cv2.LINE_AA)
+
+    # 3) ไฟสถานะ OK / NG มุมขวาบน
+    ok = len(found) == 0
+    badge_color = (40, 195, 95) if ok else (225, 45, 45)
+    r = max(22, w // 18)
+    c = (w - r - 14, r + 14)
+    cv2.circle(img, c, r + 4, (255, 255, 255), -1)
+    cv2.circle(img, c, r, badge_color, -1)
+    btxt = "OK" if ok else "NG"
+    bfs = r / 28.0
+    (btw, bth), _ = cv2.getTextSize(btxt, F, bfs, 3)
+    cv2.putText(img, btxt, (c[0] - btw // 2, c[1] + bth // 2),
+                F, bfs, (255, 255, 255), 3, cv2.LINE_AA)
+
+    # 4) แถบสรุปผลด้านล่าง
+    bar = max(36, h // 15)
+    cv2.rectangle(img, (0, h - bar), (w, h), (22, 22, 26), -1)
+    if ok:
+        summary = "QC PASS | 0 defects"
+        scolor = (80, 220, 120)
+    else:
+        names = sorted({d["label"].replace("bottle_", "").replace("hazelnut_", "").replace("metal_nut_", "") for d in found})
+        summary = f"QC REJECT | {len(found)} defect(s): " + ", ".join(names)
+        scolor = (255, 210, 70)
+    cv2.putText(img, summary, (14, h - bar // 3), F, max(0.55, bar / 52.0), scolor, 2, cv2.LINE_AA)
     return img
