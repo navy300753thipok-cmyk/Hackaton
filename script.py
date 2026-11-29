@@ -50,6 +50,17 @@ MAX_BOXES = 8       # แต่ละภาพเก็บไม่เกิน�
 OVERLAP = 1.0       # ปิด cross-class NMS (ผลการทดลอง exp04 ชี้ว่าสเกลคะแนนแต่ละคลาสต่างกัน)
 
 
+def _containment(a, b):
+    """สัดส่วนพื้นที่ทับซ้อนเทียบกับกรอบที่เล็กกว่า (0 ถึง 1)"""
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    if iw <= 0.0 or ih <= 0.0:
+        return 0.0
+    aa = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+    ba = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+    return (iw * ih) / min(aa, ba)
+
+
 def iou(a, b):
     """กรอบ a กับ b ทับกันแค่ไหน: 0 = ไม่ทับเลย, 1 = ทับกันพอดี"""
     w = min(a[2], b[2]) - max(a[0], b[0])
@@ -450,7 +461,7 @@ def my_filter(image, detections):
                             # ต้องมั่นใจว่ากรอบรูด้านในมีลักษณะรูเจาะจริง (ไม่ใช่ crack ที่ dpx ต่ำ)
                             hix1, hiy1 = max(0, int(round(hx1))), max(0, int(round(hy1)))
                             hix2, hiy2 = min(w, int(round(hx2))), min(h, int(round(hy2)))
-                            if int(hz["dark_in"][hiy1:hiy2, hix1:hix2].sum()) >= 350:
+                            if int(hz["dark_in"][hiy1:hiy2, hix1:hix2].sum()) >= 80:
                                 has_inner = True
                                 break
                     if has_inner:
@@ -496,7 +507,7 @@ def my_filter(image, detections):
                     continue
                 if glint_px < 60 and local_p90 < 30.0 and local_in90 < 19.3:
                     continue
-                bs_cands.append((d["score"], d))
+                bs_cands.append((d["score"], ang_idx, d))
                 continue
         keep.append(d)
 
@@ -510,7 +521,7 @@ def my_filter(image, detections):
             keep.append(contam_cands[0][1])
         elif bs_cands:
             bs_cands.sort(key=lambda x: x[0], reverse=True)
-            keep.append(bs_cands[0][1])
+            keep.append(bs_cands[0][2])
 
     if print_cands:
         print_cands.sort(key=lambda x: x[0], reverse=True)
@@ -533,58 +544,94 @@ def my_filter(image, detections):
         if chosen_hole is not None:
             keep.append(chosen_hole)
 
-    # ลดกรอบซ้ำข้ามคลาสบนเฮเซลนัท: หากจุดเดียวกันชัดว่าเป็นรูเจาะหรือรอยตัดที่ทรงยาว/คะแนนสูงกว่า ให้ตัด crack ซ้อนทิ้ง
+    # ลดกรอบซ้ำข้ามคลาสบนเฮเซลนัทอย่างสมเหตุสมผลตามขนาดและคะแนน
     if is_hazelnut and not print_cands:
         holes = [d for d in keep if d["label"] == "hazelnut_hole"]
         cuts = [d for d in keep if d["label"] == "hazelnut_cut"]
-        if holes or cuts:
-            filtered_hz = []
-            for d in keep:
-                if d["label"] == "hazelnut_crack":
-                    def _ov_any(box_a, boxes_b):
-                        ax1, ay1, ax2, ay2 = box_a
-                        aa = max(1.0, (ax2 - ax1) * (ay2 - ay1))
-                        for b in boxes_b:
-                            bx1, by1, bx2, by2 = b["box"]
-                            ba = max(1.0, (bx2 - bx1) * (by2 - by1))
-                            iw = max(0.0, min(ax2, bx2) - max(ax1, bx1))
-                            ih = max(0.0, min(ay2, by2) - max(ay1, by1))
-                            if max(iou(box_a, b["box"]), (iw * ih) / min(aa, ba)) > 0.45:
-                                return True
+        cracks = [d for d in keep if d["label"] == "hazelnut_crack"]
+        filtered_hz = []
+        for d in keep:
+            da = max(1.0, (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]))
+            if d["label"] == "hazelnut_crack":
+                if any(max(iou(d["box"], h_box["box"]), _containment(d["box"], h_box["box"])) > 0.45 for h_box in holes):
+                    continue
+                def _cut_beats(c_box):
+                    cx1, cy1, cx2, cy2 = c_box["box"]
+                    cw, ch = max(1.0, cx2 - cx1), max(1.0, cy2 - cy1)
+                    ca = cw * ch
+                    c_asp = max(cw, ch) / min(cw, ch)
+                    # กรอบ cut จิ๋ว (< 40% ของ crack) ห้ามไปลบกรอบ crack ใหญ่กว่าทิ้ง!
+                    if ca < 0.40 * da and iou(d["box"], c_box["box"]) < 0.45:
                         return False
-                    if _ov_any(d["box"], holes):
-                        continue
-                    def _cut_beats(c_box):
-                        cx1, cy1, cx2, cy2 = c_box["box"]
-                        cw, ch = max(1.0, cx2 - cx1), max(1.0, cy2 - cy1)
-                        c_asp = max(cw, ch) / min(cw, ch)
-                        dx1, dy1, dx2, dy2 = d["box"]
-                        iw = max(0.0, min(dx2, cx2) - max(dx1, cx1))
-                        ih = max(0.0, min(dy2, cy2) - max(dy1, cy1))
-                        min_a = max(1.0, min((dx2 - dx1) * (dy2 - dy1), cw * ch))
-                        ov = max(iou(d["box"], c_box["box"]), (iw * ih) / min_a)
-                        return ov > 0.45 and (c_box["score"] > d["score"] or c_asp >= 1.8)
-                    if any(_cut_beats(c_box) for c_box in cuts):
-                        continue
-                elif d["label"] == "hazelnut_cut":
-                    # ถ้ากรอบเดียวกันชัดว่าเป็น crack คะแนนสูงกว่าและทรงไม่ยาว ตัด cut ซ้อนทิ้ง
-                    cracks = [k for k in keep if k["label"] == "hazelnut_crack"]
-                    dx1, dy1, dx2, dy2 = d["box"]
-                    dw, dh = max(1.0, dx2 - dx1), max(1.0, dy2 - dy1)
-                    d_asp = max(dw, dh) / min(dw, dh)
-                    if d_asp < 1.8 and any(iou(d["box"], cr["box"]) > 0.45 and cr["score"] > d["score"] for cr in cracks):
-                        continue
-                filtered_hz.append(d)
-            keep = filtered_hz
+                    ov = max(iou(d["box"], c_box["box"]), _containment(d["box"], c_box["box"]))
+                    return ov > 0.45 and (c_box["score"] > d["score"] or c_asp >= 1.8)
+                if any(_cut_beats(c_box) for c_box in cuts):
+                    continue
+            elif d["label"] == "hazelnut_cut":
+                # ถ้าซ้อนกับรูเจาะที่ตรวจพบแล้ว ให้ตัด cut ซ้อนทิ้ง
+                if any(max(iou(d["box"], h_box["box"]), _containment(d["box"], h_box["box"])) > 0.45 for h_box in holes):
+                    continue
+                # ถ้ากรอบ cut จิ๋วซ้อนอยู่ในกรอบ crack ใหญ่คะแนนสูงกว่า ให้ตัดออก
+                if any(_containment(d["box"], cr["box"]) > 0.60 and da < 0.25 * max(1.0, (cr["box"][2] - cr["box"][0]) * (cr["box"][3] - cr["box"][1])) and cr["score"] > d["score"] for cr in cracks):
+                    continue
+                dx1, dy1, dx2, dy2 = d["box"]
+                dw, dh = max(1.0, dx2 - dx1), max(1.0, dy2 - dy1)
+                d_asp = max(dw, dh) / min(dw, dh)
+                if d_asp < 1.8 and any(iou(d["box"], cr["box"]) > 0.45 and cr["score"] > d["score"] for cr in cracks):
+                    continue
+            filtered_hz.append(d)
+        keep = filtered_hz
+
+        # ลดกรอบซ้ำแบบซ้อนกันภายในคลาส hazelnut_cut เอง (เช่น กรอบย่อยซ้อนอยู่ในกรอบรอยตัดเต็ม)
+        cut_list = [d for d in keep if d["label"] == "hazelnut_cut"]
+        if len(cut_list) > 1:
+            non_cut = [d for d in keep if d["label"] != "hazelnut_cut"]
+            # เรียงกรอบใหญ่ก่อนถ้าซ้อนกัน >= 70% เพื่อไม่ให้กรอบเศษย่อยมาแย่งกรอบรอยตัดเต็ม
+            cut_dedup = []
+            for d in sorted(cut_list, key=lambda x: (x["box"][2] - x["box"][0]) * (x["box"][3] - x["box"][1]), reverse=True):
+                if any(_containment(d["box"], k["box"]) >= 0.70 for k in cut_dedup):
+                    continue
+                cut_dedup.append(d)
+            keep = non_cut + cut_dedup
 
     # ลดกรอบซ้ำข้ามคลาสบนน็อตโลหะ: หากจุดเดียวกันเป็นขางอหรือสีเปื้อนแล้ว ไม่ทักซ้ำเป็นรอยขีดข่วน
     if is_metal_nut and not nut_flipped:
+        # หากภาพนี้มีรอยขีดข่วนคะแนนสูงมาก (>=0.135) อยู่แล้ว ให้ตัดขางอคะแนนต่ำ (<0.13) ที่ไปทักขอบรอยขีดทิ้ง
+        max_sc_score = max((d["score"] for d in keep if d["label"] == "metal_nut_scratch"), default=0.0)
+        if max_sc_score >= 0.135:
+            keep = [d for d in keep if not (d["label"] == "metal_nut_bent" and d["score"] < 0.13)]
+
+        # ถ้ามีขางอ > 1 กรอบ กรอบที่ 2 ต้องมีสมมาตร C4 พังชัดเจน (shPx >= 1000)
+        bents = [d for d in keep if d["label"] == "metal_nut_bent"]
+        if len(bents) > 1 and nut is not None:
+            bents.sort(key=lambda d: d["score"], reverse=True)
+            valid_bents = [bents[0]]
+            for d in bents[1:]:
+                bx1, by1, bx2, by2 = [int(round(v)) for v in d["box"]]
+                sh2 = int(nut["shape_asym"][max(0, by1):min(h, by2), max(0, bx1):min(w, bx2)].sum())
+                if sh2 >= 1000:
+                    valid_bents.append(d)
+            keep = [d for d in keep if d["label"] != "metal_nut_bent"] + valid_bents
+
         strong_mn = [d for d in keep if d["label"] in ("metal_nut_bent", "metal_nut_color")]
         if strong_mn:
             keep = [
                 d for d in keep
                 if not (d["label"] == "metal_nut_scratch" and any(iou(d["box"], s["box"]) > 0.35 for s in strong_mn))
             ]
+
+        # ลดกรอบใหญ่ที่ครอบทับกรอบรอยขีดย่อยที่ตรวจเจอชัดเจนแล้ว (กันกรอบรวมร่าง)
+        sc_list = [d for d in keep if d["label"] == "metal_nut_scratch"]
+        if len(sc_list) > 1:
+            non_sc = [d for d in keep if d["label"] != "metal_nut_scratch"]
+            sc_dedup = []
+            # เรียงจากกรอบเล็กไปใหญ่: เก็บรอยขีดแต่ละเส้นไว้ แล้วตัดเฉพาะกรอบใหญ่ที่ครอบคลุมกรอบย่อย >= 70%
+            for d in sorted(sc_list, key=lambda x: (x["box"][2] - x["box"][0]) * (x["box"][3] - x["box"][1])):
+                da = max(1.0, (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]))
+                if any(_containment(d["box"], k["box"]) >= 0.70 and da > 1.8 * max(1.0, (k["box"][2] - k["box"][0]) * (k["box"][3] - k["box"][1])) for k in sc_dedup):
+                    continue
+                sc_dedup.append(d)
+            keep = non_sc + sc_dedup
 
     if is_bottle and any(d["label"] in ("bottle_broken_large", "bottle_contamination") for d in keep):
         keep = [d for d in keep if d["label"] != "bottle_broken_small"]
