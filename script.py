@@ -404,6 +404,10 @@ def my_filter(image, detections):
             if br < 0.32 or sh_px < 1200 or (sh_px / area) < 0.13:
                 continue
         elif lbl == "metal_nut_scratch" and nut is not None:
+            # หากตำแหน่งเดียวกัน OWLv2 มั่นใจสูงมากว่าเป็นขางอ/พับ (>=0.22 และสูงกว่ารอยขีด >=1.5 เท่า) ไม่ใช่รอยขีดข่วนผิวเรียบ
+            bent_same = max((b["score"] for b in detections if b["label"] == "metal_nut_bent" and iou(b["box"], d["box"]) > 0.50), default=0.0)
+            if bent_same >= 0.22 and bent_same > 1.5 * d["score"]:
+                continue
             bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
             br = float(np.hypot(bcx - nut["cx"], bcy - nut["cy"]) / min(h, w))
             fg_ov = float(nut["nut_mask"][iy1:iy2, ix1:ix2].sum()) / area
@@ -421,7 +425,7 @@ def my_filter(image, detections):
                 if scr_fr < 0.04 or gr_drop < 4.0 or sat_drop < 11.0:
                     continue
             elif d["score"] >= 0.055:
-                if scr_fr < 0.08 or gr_drop < 5.5 or sat_drop < 10.5:
+                if scr_fr < 0.10 or gr_drop < 5.5 or sat_drop < 10.5:
                     continue
             elif d["score"] >= 0.042:
                 if scr_fr < 0.11 or gr_drop < 7.5 or sat_drop < 13.0:
@@ -722,10 +726,10 @@ def my_filter(image, detections):
 
     # ลดกรอบซ้ำข้ามคลาสบนน็อตโลหะ: หากจุดเดียวกันเป็นขางอหรือสีเปื้อนแล้ว ไม่ทักซ้ำเป็นรอยขีดข่วน
     if is_metal_nut and not nut_flipped:
-        # หากภาพนี้มีรอยขีดข่วนคะแนนสูงมาก (>=0.135) อยู่แล้ว ให้ตัดขางอคะแนนต่ำ (<0.13) ที่ไปทักขอบรอยขีดทิ้ง
+        # หากภาพนี้มีรอยขีดข่วนคะแนนสูงมาก (>=0.135) อยู่แล้ว ให้ตัดขางอที่คะแนนต่ำกว่ากรอบรอยขีดหลักทิ้ง
         max_sc_score = max((d["score"] for d in keep if d["label"] == "metal_nut_scratch"), default=0.0)
         if max_sc_score >= 0.135:
-            keep = [d for d in keep if not (d["label"] == "metal_nut_bent" and d["score"] < 0.13)]
+            keep = [d for d in keep if not (d["label"] == "metal_nut_bent" and d["score"] < max_sc_score)]
 
         # ถ้ามีขางอ > 1 กรอบ กรอบที่ 2 ต้องอยู่คนละขา (ห่างกัน >= 45 องศา) และมีสมมาตร C4 พังชัดเจน (shPx >= 1000)
         bents = [d for d in keep if d["label"] == "metal_nut_bent"]
@@ -750,10 +754,54 @@ def my_filter(image, detections):
                 if not (d["label"] == "metal_nut_scratch" and any(iou(d["box"], s["box"]) > 0.35 for s in strong_mn))
             ]
 
+        # หากน็อตชิ้นนี้มีรอยขีดข่วนหลักที่ยืนยันแล้วอย่างน้อย 1 จุด ตรวจหารอยขีดเส้นเล็กขนานกัน (fine linear scratches)
+        # ซึ่งเปิดเนื้อเหล็กบางกว่าแต่มี Structure Tensor Coherence สูงมาก (>= 0.45) และมีพิกเซลเคลือบหลุดจริง
+        sc_list = [d for d in keep if d["label"] == "metal_nut_scratch"]
+        if sc_list and nut is not None:
+            gx_m = cv2.Sobel(gray.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
+            gy_m = cv2.Sobel(gray.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
+            extra_fine = []
+            for d in detections:
+                if d["label"] != "metal_nut_scratch" or d["score"] < 0.042 or d in sc_list:
+                    continue
+                x1, y1, x2, y2 = d["box"]
+                sz_f = (x2 - x1) * (y2 - y1) / (w * h)
+                if sz_f < 0.015 or sz_f > 0.25:
+                    continue
+                if any(max(iou(d["box"], k["box"]), _containment(d["box"], k["box"])) > 0.30 for k in sc_list):
+                    continue
+                if strong_mn and any(iou(d["box"], s["box"]) > 0.35 for s in strong_mn):
+                    continue
+                ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
+                ix2, iy2 = min(w, int(round(x2))), min(h, int(round(y2)))
+                area_f = max(1, (ix2 - ix1) * (iy2 - iy1))
+                bcx_f, bcy_f = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
+                br_f = float(np.hypot(bcx_f - nut["cx"], bcy_f - nut["cy"]) / min(h, w))
+                fg_ov_f = float(nut["nut_mask"][iy1:iy2, ix1:ix2].sum()) / area_f
+                if br_f < 0.12 or fg_ov_f < 0.90:
+                    continue
+                fg_in_f = nut["eroded_fg"][iy1:iy2, ix1:ix2]
+                if int(fg_in_f.sum()) < 50:
+                    continue
+                scr_px_f = int(nut["scraped_mask"][iy1:iy2, ix1:ix2].sum())
+                if scr_px_f < 350:
+                    continue
+                gr_d_f = nut["med_gr"] - float(np.percentile(nut["gr_tint"][iy1:iy2, ix1:ix2][fg_in_f], 15))
+                sat_d_f = nut["med_sat"] - float(np.percentile(nut["sat"][iy1:iy2, ix1:ix2][fg_in_f], 15))
+                if gr_d_f < 4.0 or sat_d_f < 7.0:
+                    continue
+                cgx_f, cgy_f = gx_m[iy1:iy2, ix1:ix2][fg_in_f], gy_m[iy1:iy2, ix1:ix2][fg_in_f]
+                jxx_f, jyy_f, jxy_f = float((cgx_f * cgx_f).mean()), float((cgy_f * cgy_f).mean()), float((cgx_f * cgy_f).mean())
+                coh_f = float(np.hypot(jxx_f - jyy_f, 2.0 * jxy_f) / (jxx_f + jyy_f + 1e-6))
+                if coh_f >= 0.45:
+                    extra_fine.append(d)
+            if extra_fine:
+                keep = keep + extra_fine
+                sc_list = [d for d in keep if d["label"] == "metal_nut_scratch"]
+
         # ลดกรอบซ้ำซ้อนภายใน metal_nut_scratch แบบ 2 ขั้น:
         # ขั้น 1: ตัดกรอบรวมร่างขนาดใหญ่มาก (> 0.18) ที่ครอบทับกรอบรอยขีดย่อย >= 70%
         # ขั้น 2: ตัดกรอบย่อยคะแนนต่ำมาก (< 0.65x) ที่ซ้อนอยู่ในกรอบรอยขีดหลัก >= 70%
-        sc_list = [d for d in keep if d["label"] == "metal_nut_scratch"]
         if len(sc_list) > 1:
             non_sc = [d for d in keep if d["label"] != "metal_nut_scratch"]
             drop1 = set()
@@ -771,13 +819,30 @@ def my_filter(image, detections):
             drop2 = set()
             for i_a, a in enumerate(sc_mid):
                 aa = max(1.0, (a["box"][2] - a["box"][0]) * (a["box"][3] - a["box"][1]))
+                ax1, ay1 = max(0, int(round(a["box"][0]))), max(0, int(round(a["box"][1])))
+                ax2, ay2 = min(w, int(round(a["box"][2]))), min(h, int(round(a["box"][3])))
+                a_fg = max(1, int(nut["eroded_fg"][ay1:ay2, ax1:ax2].sum())) if nut is not None else 1
+                a_spx = int(nut["scraped_mask"][ay1:ay2, ax1:ax2].sum()) if nut is not None else 0
+                a_sfr = a_spx / a_fg
                 for i_b, b in enumerate(sc_mid):
                     if i_a == i_b:
                         continue
                     ba = max(1.0, (b["box"][2] - b["box"][0]) * (b["box"][3] - b["box"][1]))
-                    if aa < 0.55 * ba and a["score"] < b["score"] * 0.65 and _containment(a["box"], b["box"]) >= 0.70:
+                    cont = _containment(a["box"], b["box"])
+                    # 2a) กรอบย่อยคะแนนต่ำมากซ้อนอยู่ในกรอบหลัก >= 70%
+                    if aa < 0.55 * ba and a["score"] < b["score"] * 0.65 and cont >= 0.70:
                         drop2.add(i_a)
                         break
+                    # 2b) ชิ้นส่วนย่อยของรอยถลอกแผ่นเดียวกัน (ซ้อน >= 35%) เมื่อกรอบใหญ่กว่าครอบเนื้อเหล็กถลอกหนาแน่นกว่าและมากกว่า >= 3 เท่า
+                    if nut is not None and ba > 2.0 * aa and (ba / (w * h)) <= 0.18 and cont >= 0.35:
+                        bx1, by1 = max(0, int(round(b["box"][0]))), max(0, int(round(b["box"][1])))
+                        bx2, by2 = min(w, int(round(b["box"][2]))), min(h, int(round(b["box"][3])))
+                        b_fg = max(1, int(nut["eroded_fg"][by1:by2, bx1:bx2].sum()))
+                        b_spx = int(nut["scraped_mask"][by1:by2, bx1:bx2].sum())
+                        b_sfr = b_spx / b_fg
+                        if b_sfr > a_sfr and b_spx >= 3.0 * a_spx:
+                            drop2.add(i_a)
+                            break
             sc_dedup = [d for idx_s, d in enumerate(sc_mid) if idx_s not in drop2]
             keep = non_sc + sc_dedup
 

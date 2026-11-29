@@ -42,6 +42,7 @@ stenciled white characters
 bent metal tip
 dented metal edge
 damaged metal corner
+bent metal damage
 
 [metal_nut_color]         # น็อตโลหะ: มีสีเปื้อนบนน็อต
 ink stain on metal
@@ -56,3 +57,4 @@ an upside down metal nut
 a scratch on metal
 scratched metal surface
 bright scratch lines on metal
+scraped metal area
