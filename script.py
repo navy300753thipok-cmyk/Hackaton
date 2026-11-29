@@ -6,14 +6,14 @@ THRESHOLD = {
     "bottle_broken_large":  0.28,
     "bottle_broken_small":  0.015,
     "bottle_contamination": 0.035,
-    "hazelnut_crack":       0.20,
-    "hazelnut_cut":         0.30,
-    "hazelnut_hole":        0.50,
+    "hazelnut_crack":       0.055,
+    "hazelnut_cut":         0.15,
+    "hazelnut_hole":        0.45,
     "hazelnut_print":       0.005,
-    "metal_nut_bent":       0.15,
+    "metal_nut_bent":       0.05,
     "metal_nut_color":      0.04,
     "metal_nut_flip":       0.01,
-    "metal_nut_scratch":    0.10,
+    "metal_nut_scratch":    0.065,
 }
 
 
@@ -26,10 +26,10 @@ SIZE_RANGE = {
     "hazelnut_cut":         (0.002,  0.28),
     "hazelnut_hole":        (0.0015, 0.25),
     "hazelnut_print":       (0.01,   0.25),
-    "metal_nut_bent":       (0.005,  0.30),
+    "metal_nut_bent":       (0.005,  0.25),
     "metal_nut_color":      (0.005,  0.25),
     "metal_nut_flip":       (0.50,   0.98),
-    "metal_nut_scratch":    (0.01,   0.35),
+    "metal_nut_scratch":    (0.015,  0.22),
 }
 
 MAX_PER_LABEL = {
@@ -41,7 +41,7 @@ MAX_PER_LABEL = {
     "hazelnut_hole":        2,
     "hazelnut_print":       1,
     "metal_nut_bent":       2,
-    "metal_nut_color":      2,
+    "metal_nut_color":      1,
     "metal_nut_flip":       1,
     "metal_nut_scratch":    3,
 }
@@ -104,11 +104,24 @@ def _analyze_metal_nut(image, gray):
     chroma_mask = (((r_ch - g_ch) > 12.0) | ((b_ch - g_ch) > 14.0)) & (filled > 0)
     dark_ink_mask = interior & (gray < 48)
 
+    # C4 4-fold rotational self-symmetry (90/180/270 deg around nut centroid):
+    # Intact 4-pronged nut is C4 symmetric; a bent prong breaks silhouette symmetry!
+    m_f = mask.astype(np.float32)
+    rot_m = [m_f]
+    for ang in (90, 180, 270):
+        M = cv2.getRotationMatrix2D((cx, cy), ang, 1.0)
+        rot_m.append(cv2.warpAffine(m_f, M, (w, h), flags=cv2.INTER_NEAREST, borderValue=0))
+    med_m = np.median(np.stack(rot_m, axis=0), axis=0)
+    shape_asym = np.abs(m_f - med_m) > 0.5
+
     return {
         "flipped": flipped,
         "chroma_mask": chroma_mask,
         "dark_ink_mask": dark_ink_mask,
         "nut_mask": filled > 0,
+        "shape_asym": shape_asym,
+        "cx": cx,
+        "cy": cy,
     }
 
 
@@ -159,6 +172,38 @@ def _analyze_bottle(image, gray):
     }
 
 
+def _analyze_hazelnut(image, gray):
+    """Rotation- & flip-invariant optical & surface analysis of a hazelnut on dark background.
+    Computes:
+      - white_mask: high-V low-S white ink pixels (hazelnut_print)
+      - nut_filled: silhouette of the hazelnut
+      - interior: eroded silhouette (excludes black background)
+      - dark_in: deep shadow / hole pixels inside the hazelnut (gray < 38)
+      - grad: Sobel edge magnitude (high on sharp cracks/cuts/holes, low on smooth shell)
+    """
+    hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+    white_mask = (hsv[:, :, 2] > 165) & (hsv[:, :, 1] < 70)
+
+    nmask = (gray > 32).astype(np.uint8)
+    cnts, _ = cv2.findContours(nmask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(nmask)
+    if cnts:
+        cv2.drawContours(filled, [max(cnts, key=cv2.contourArea)], -1, 1, -1)
+    interior = cv2.erode(filled, np.ones((15, 15), np.uint8)) > 0
+    dark_in = interior & (gray < 38)
+
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.hypot(gx, gy)
+    return {
+        "white_mask": white_mask,
+        "filled": filled > 0,
+        "interior": interior,
+        "dark_in": dark_in,
+        "grad": grad,
+    }
+
+
 def my_filter(image, detections):
     """เลือกกรอบที่จะเก็บไว้ — เรียกทีละภาพ (ทุกกรอบมาจาก OWLv2 ไม่สร้างหรือแก้พิกัด)
     image      : ภาพ (numpy RGB  สูง x กว้าง x 3)
@@ -178,11 +223,7 @@ def my_filter(image, detections):
     nut = _analyze_metal_nut(image, gray) if is_metal_nut else None
     nut_flipped = nut["flipped"] if nut is not None else False
     bot = _analyze_bottle(image, gray) if is_bottle else None
-
-    white_mask = None
-    if is_hazelnut:
-        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
-        white_mask = (hsv[:, :, 2] > 165) & (hsv[:, :, 1] < 70)
+    hz = _analyze_hazelnut(image, gray) if is_hazelnut else None
 
     keep = []
     print_cands = []
@@ -199,7 +240,9 @@ def my_filter(image, detections):
 
         ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
         ix2, iy2 = min(w, int(round(x2))), min(h, int(round(y2)))
-        area = max(1, (ix2 - ix1) * (iy2 - iy1))
+        bw, bh = max(1, ix2 - ix1), max(1, iy2 - iy1)
+        area = bw * bh
+        aspect = max(bw, bh) / max(1, min(bw, bh))
 
         if lbl == "metal_nut_flip":
             if not nut_flipped:
@@ -213,11 +256,48 @@ def my_filter(image, detections):
             has_dark_ink = (dpx >= 1000) and ((dpx / area) >= 0.04)
             if not (has_chroma or has_dark_ink):
                 continue
-        elif lbl == "hazelnut_print":
-            wpx = int(white_mask[iy1:iy2, ix1:ix2].sum())
-            if wpx >= 1200 and (wpx / area) >= 0.05:
-                print_cands.append((wpx, d))
-            continue
+        elif lbl == "metal_nut_bent" and nut is not None:
+            # ตรวจสอบสมมาตรการหมุน 4 ด้าน (C4): ขาที่งอจะทำลายสมมาตรขอบนอกอย่างชัดเจน
+            bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
+            br = float(np.hypot(bcx - nut["cx"], bcy - nut["cy"]) / min(h, w))
+            sh_px = int(nut["shape_asym"][iy1:iy2, ix1:ix2].sum())
+            if br < 0.28 or sh_px < 1100 or (sh_px / area) < 0.10:
+                continue
+        elif lbl == "metal_nut_scratch" and nut is not None:
+            bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
+            br = float(np.hypot(bcx - nut["cx"], bcy - nut["cy"]) / min(h, w))
+            fg_ov = float(nut["nut_mask"][iy1:iy2, ix1:ix2].sum()) / area
+            if br < 0.12 or fg_ov < 0.50:
+                continue
+        elif is_hazelnut and hz is not None:
+            if lbl == "hazelnut_print":
+                wpx = int(hz["white_mask"][iy1:iy2, ix1:ix2].sum())
+                if wpx >= 1200 and (wpx / area) >= 0.05:
+                    print_cands.append((wpx, d))
+                continue
+            in_crop = hz["interior"][iy1:iy2, ix1:ix2]
+            if in_crop.sum() < 20:
+                continue
+            nov = float(hz["filled"][iy1:iy2, ix1:ix2].sum()) / area
+            dpx = int(hz["dark_in"][iy1:iy2, ix1:ix2].sum())
+            dfrac = dpx / area
+            g_in = hz["grad"][iy1:iy2, ix1:ix2][in_crop]
+            g95 = float(np.percentile(g_in, 95))
+            gmn = float(g_in.mean())
+            min_in = int(gray[iy1:iy2, ix1:ix2][in_crop].min())
+
+            if lbl == "hazelnut_cut":
+                # รอยบาก/รอยตัด: คมชัด (g95 สูง) เผยเนื้อในเปลือกสว่าง ไม่ใช่หลุมดำ/ฐานมืด (dfrac ต่ำ)
+                if dfrac > 0.03 or g95 < 58.0 or size > 0.23:
+                    continue
+            elif lbl == "hazelnut_hole":
+                # รูเจาะ: ทรงค่อนข้างกลม (aspect <= 1.65) มีความมืดลึกข้างในและขอบคม
+                if aspect > 1.65 or dpx < 400 or min_in > 26 or g95 < 50.0:
+                    continue
+            elif lbl == "hazelnut_crack":
+                # เปลือกแตก: อยู่บนตัวเมล็ด (nov สูง) มีขอบรอยแตกคมชัดและเงาแตกลึก (ตัดเปลือกเรียบปกติ)
+                if nov < 0.88 or g95 < 54.0 or gmn < 17.5 or min_in > 26 or aspect > 2.2:
+                    continue
         elif is_bottle and bot is not None:
             bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
             brn = float(np.hypot(bcx - bot["cx"], bcy - bot["cy"]) / (bot["rad"] + 1e-6))
@@ -227,19 +307,16 @@ def my_filter(image, detections):
             box_hole_p99 = float(np.percentile(gray[iy1:iy2, ix1:ix2][in_hole], 99)) if in_hole.sum() > 20 else 0.0
 
             if lbl == "bottle_contamination":
-                # ต้องมีสัญญาณสิ่งปนเปื้อนในช่องกลางขวด และกรอบต้องทับช่องกลางหรือมีวัตถุสว่างยื่นเข้าไป
                 if not (bot["hole_contam"] or box_hole_p99 >= 58.0):
                     continue
                 if hole_ov < 0.12 and box_hole_p99 < 58.0:
                     continue
             elif lbl == "bottle_broken_large":
-                # ปากขวดแตกใหญ่: ต้องมีความไม่สมมาตรของวงปากขวดกว้าง + แสงสะท้อนรอยแตก + ไม่ใช่ขวดปนเปื้อน
                 if bot["hole_contam"] or not bot["rim_broken"]:
                     continue
                 if bot["anom_sectors"] < 10 or glint_px < 250:
                     continue
             elif lbl == "bottle_broken_small":
-                # ปากขวดบิ่นเล็ก: กรอบอยู่บนวงขอบปากขวด + มีประกายรอยบิ่น + ไม่ใช่ขวดปนเปื้อนหรือแตกใหญ่
                 if bot["hole_contam"] or not bot["rim_broken"]:
                     continue
                 if brn < 0.28 or brn > 0.74 or glint_px < 120:
@@ -248,9 +325,33 @@ def my_filter(image, detections):
 
     if print_cands:
         print_cands.sort(key=lambda x: x[0], reverse=True)
-        keep.append(print_cands[0][1])
+        # หากมีหมึกพิมพ์สีขาวชัดเจน เก็บเฉพาะกรอบหมึกพิมพ์ (ไม่ให้ทักรอยขาวเป็นรอยตัด/แตกซ้ำ)
+        keep = [print_cands[0][1]]
 
-    # หากขวดตรวจพบว่าปากแตกใหญ่ (broken_large) แล้ว ไม่ต้องทักซ้ำเป็น broken_small
+    # ลดกรอบซ้ำข้ามคลาสบนเฮเซลนัท: หากจุดเดียวกันชัดว่าเป็นรูเจาะหรือรอยตัด ให้ตัด crack ซ้อนทิ้ง
+    if is_hazelnut and not print_cands:
+        holes = [d for d in keep if d["label"] == "hazelnut_hole"]
+        cuts = [d for d in keep if d["label"] == "hazelnut_cut"]
+        if holes or cuts:
+            filtered_hz = []
+            for d in keep:
+                if d["label"] == "hazelnut_crack":
+                    if any(iou(d["box"], h_box["box"]) > 0.45 for h_box in holes):
+                        continue
+                    if any(iou(d["box"], c_box["box"]) > 0.45 for c_box in cuts):
+                        continue
+                filtered_hz.append(d)
+            keep = filtered_hz
+
+    # ลดกรอบซ้ำข้ามคลาสบนน็อตโลหะ: หากจุดเดียวกันเป็นขางอหรือสีเปื้อนแล้ว ไม่ทักซ้ำเป็นรอยขีดข่วน
+    if is_metal_nut and not nut_flipped:
+        strong_mn = [d for d in keep if d["label"] in ("metal_nut_bent", "metal_nut_color")]
+        if strong_mn:
+            keep = [
+                d for d in keep
+                if not (d["label"] == "metal_nut_scratch" and any(iou(d["box"], s["box"]) > 0.35 for s in strong_mn))
+            ]
+
     if is_bottle and any(d["label"] == "bottle_broken_large" for d in keep):
         keep = [d for d in keep if d["label"] != "bottle_broken_small"]
 
