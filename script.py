@@ -3,17 +3,17 @@ import cv2
 
 # เกณฑ์ความมั่นใจของแต่ละแบบ (0 ถึง 1) — กรอบที่คะแนนต่ำกว่านี้ถูกตัดทิ้ง
 THRESHOLD = {
-    "bottle_broken_large":  0.22,
+    "bottle_broken_large":  0.28,
     "bottle_broken_small":  0.015,
     "bottle_contamination": 0.035,
     "hazelnut_crack":       0.055,
-    "hazelnut_cut":         0.16,
-    "hazelnut_hole":        0.50,
+    "hazelnut_cut":         0.10,
+    "hazelnut_hole":        0.06,
     "hazelnut_print":       0.005,
-    "metal_nut_bent":       0.10,
+    "metal_nut_bent":       0.11,
     "metal_nut_color":      0.06,
     "metal_nut_flip":       0.01,
-    "metal_nut_scratch":    0.042,
+    "metal_nut_scratch":    0.028,
 }
 
 
@@ -29,7 +29,7 @@ SIZE_RANGE = {
     "metal_nut_bent":       (0.005,  0.25),
     "metal_nut_color":      (0.005,  0.25),
     "metal_nut_flip":       (0.50,   0.98),
-    "metal_nut_scratch":    (0.015,  0.22),
+    "metal_nut_scratch":    (0.015,  0.28),
 }
 
 MAX_PER_LABEL = {
@@ -146,11 +146,13 @@ def _analyze_metal_nut(image, gray):
 
 
 def _analyze_bottle(image, gray):
-    """Rotation- & flip-invariant circular symmetry & optical analysis of a top-down bottle.
-    Returns geometric masks (center hole, rim glint) and physical anomaly indicators:
-      - hole_contam: foreign material / haze / liquid inside the dark bottle opening
-      - rim_broken: specular glass fracture + circular rim asymmetry
-      - wide_break: wide angular extent of circular rim breakage (distinguishes large vs small)
+    """Rotation- & flip-invariant SO(2) polar circular symmetry & optical core analysis.
+    1) Strict inner core (rn < 0.32) isolates liquid/debris contamination from broken glass rims.
+    2) Polar p90 circular symmetry along glass rim [0.40..0.74] and inner lip [0.34..0.56]
+       catches both large shattered rims and thin/matte small chips & wall filaments while
+       staying flat on all intact bottles (bottle_ok: max_p90 <= 39.9, in_p90 <= 19.1).
+    3) Pixel-level symmetry residual map `sym_err` ranks verbatim OWLv2 boxes by true
+       physical alignment with the anomalous pixels.
     """
     h, w = gray.shape
     bmask = gray < 200
@@ -162,43 +164,69 @@ def _analyze_bottle(image, gray):
     yy, xx = np.ogrid[:h, :w]
     rn = np.hypot(yy - cy, xx - cx) / (rad + 1e-6)
 
+    # 1) Strict inner core (rn < 0.32) for core contamination (liquid/haze/floating debris)
+    core = rn < 0.32
     hole = rn < 0.41
-    rim_glint = (rn >= 0.40) & (rn <= 0.78) & (gray > 175)
+    rim_glint = (rn >= 0.38) & (rn <= 0.78) & (gray > 175)
 
-    hole_g = gray[hole]
-    hole_std = float(hole_g.std()) if hole_g.size else 0.0
-    hole_mean = float(hole_g.mean()) if hole_g.size else 0.0
-    hole_p99 = float(np.percentile(hole_g, 99)) if hole_g.size else 0.0
-    rb_diff = float((image[:, :, 0].astype(np.float32) - image[:, :, 2].astype(np.float32))[hole].mean()) if hole_g.size else 0.0
-    # Clean / broken-rim bottles have hole std <= 4.0, mean <= 40.0, p99 <= 50.0, R-B <= -9.2
-    hole_contam = (hole_std > 4.2) or (hole_mean > 42.0) or (hole_p99 > 55.0) or (rb_diff > -5.0)
+    cg = gray[core].astype(np.float32)
+    c_std = float(cg.std()) if cg.size else 0.0
+    c_mean = float(cg.mean()) if cg.size else 0.0
+    c_p99 = float(np.percentile(cg, 99)) if cg.size else 0.0
+    c_rb = float((image[:, :, 0].astype(np.float32) - image[:, :, 2].astype(np.float32))[core].mean()) if cg.size else 0.0
+    # Clear core contamination (well above bottle_ok max: std<=5.0, mn<=40.5, p99<=54, RB<=-8.5)
+    core_contam = (c_std >= 6.8) or (c_mean >= 46.0) or (c_p99 >= 65.0) or (c_rb >= 10.0)
 
-    # Polar sampling of the circular glass rim (72 angles x 24 radii) — rotation & flip invariant
+    # 2) Denoised polar SO(2) circular symmetry (72 angles)
+    g_med = cv2.medianBlur(gray, 5).astype(np.float32)
     angles = np.linspace(0, 2 * np.pi, 72, endpoint=False)
-    radii = np.linspace(0.42, 0.74, 24) * rad
-    py = np.clip(np.round(cy + np.outer(radii, np.sin(angles))).astype(int), 0, h - 1)
-    px = np.clip(np.round(cx + np.outer(radii, np.cos(angles))).astype(int), 0, w - 1)
-    polar = gray[py, px].astype(np.float32)
-    med_prof = np.median(polar, axis=1, keepdims=True)
-    dev = np.abs(polar - med_prof).mean(axis=0)
-    anom_sectors = int((dev > 12.0).sum())
-    max_dev = float(dev.max())
 
-    # Inner circular lip integrity (rn in [0.38..0.58]): intact bottles have 0 anomalous sectors!
-    radii_in = np.linspace(0.38, 0.58, 20) * rad
+    radii_rim = np.linspace(0.40, 0.74, 30) * rad
+    py = np.clip(np.round(cy + np.outer(radii_rim, np.sin(angles))).astype(int), 0, h - 1)
+    px = np.clip(np.round(cx + np.outer(radii_rim, np.cos(angles))).astype(int), 0, w - 1)
+    polar = g_med[py, px]
+    diff = np.abs(polar - np.median(polar, axis=1, keepdims=True))
+    dev_mean = diff.mean(axis=0)
+    dev_p90 = np.percentile(diff, 90, axis=0)
+    max_p90 = float(dev_p90.max())
+    n_mean12 = int((dev_mean > 12.0).sum())
+    n_p90_35 = int((dev_p90 > 35.0).sum())
+
+    radii_in = np.linspace(0.34, 0.56, 24) * rad
     py_in = np.clip(np.round(cy + np.outer(radii_in, np.sin(angles))).astype(int), 0, h - 1)
     px_in = np.clip(np.round(cx + np.outer(radii_in, np.cos(angles))).astype(int), 0, w - 1)
-    polar_in = gray[py_in, px_in].astype(np.float32)
-    dev_in = np.abs(polar_in - np.median(polar_in, axis=1, keepdims=True)).mean(axis=0)
-    inner_hot = int((dev_in > 10.0).sum())
+    polar_in = g_med[py_in, px_in]
+    diff_in = np.abs(polar_in - np.median(polar_in, axis=1, keepdims=True))
+    in_p90 = np.percentile(diff_in, 90, axis=0)
+    max_in_p90 = float(in_p90.max())
+
+    # 3) Pixel-level SO(2) symmetry residual inside bottle interior (rn < 0.65)
+    n_bins = 70
+    r_idx = np.clip((rn * 100.0).astype(np.int32), 0, n_bins)
+    med_g = np.zeros(n_bins + 1, dtype=np.float32)
+    for b in range(n_bins):
+        m = (r_idx == b)
+        if m.any():
+            med_g[b] = np.median(g_med[m])
+    sym_inner = np.abs(g_med - med_g[r_idx])
+    sym_inner[rn >= 0.65] = 0.0
+
+    # Any non-OK circular symmetry anomaly (bottle_ok max: max_p90<=39.9, max_in_p90<=19.1, n_mean12<=3)
+    any_rim_anom = (max_in_p90 >= 19.3) or (max_p90 >= 41.0)
+    # Severe shattered glass rim (distinguishes broken_large even if glass dust falls into hole)
+    severe_rim = (max_p90 >= 65.0) and (n_mean12 >= 5) and (n_p90_35 >= 3)
 
     return {
         "cx": cx, "cy": cy, "rad": rad,
-        "hole": hole, "rim_glint": rim_glint,
-        "hole_contam": hole_contam,
-        "rim_broken": (max_dev > 24.0) and (inner_hot >= 2),
-        "anom_sectors": anom_sectors,
-        "dev": dev,
+        "hole": hole, "core": core, "rim_glint": rim_glint,
+        "sym_inner": sym_inner,
+        "core_contam": core_contam,
+        "any_rim_anom": any_rim_anom,
+        "severe_rim": severe_rim,
+        "max_p90": max_p90,
+        "max_in_p90": max_in_p90,
+        "dev_p90": dev_p90,
+        "in_p90": in_p90,
     }
 
 
@@ -268,8 +296,23 @@ def my_filter(image, detections):
                     if d["score"] > bs_local_max:
                         bs_local_max = d["score"]
 
+    # สำหรับเฮเซลนัท: รวบรวมกรอบรูเจาะขนาดเล็กคะแนนสูง (tight inner pit) เพื่อตรวจจับรูเจาะที่มีรอยร้าวแผ่รอบรู
+    hz_tight_holes = []
+    if is_hazelnut:
+        for d in detections:
+            if d["label"] == "hazelnut_hole" and d["score"] >= 0.36:
+                hx1, hy1, hx2, hy2 = d["box"]
+                hsz = (hx2 - hx1) * (hy2 - hy1) / (w * h)
+                if 0.001 <= hsz <= 0.05:
+                    hz_tight_holes.append(d)
+
     keep = []
     print_cands = []
+    hole_direct = []
+    hole_outer = []
+    contam_cands = []
+    bs_cands = []
+    bl_cands = []
     for d in detections:
         x1, y1, x2, y2 = d["box"]
         size = (x2 - x1) * (y2 - y1) / (w * h)
@@ -304,13 +347,13 @@ def my_filter(image, detections):
             bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
             br = float(np.hypot(bcx - nut["cx"], bcy - nut["cy"]) / min(h, w))
             sh_px = int(nut["shape_asym"][iy1:iy2, ix1:ix2].sum())
-            if br < 0.28 or sh_px < 1100 or (sh_px / area) < 0.10:
+            if br < 0.32 or sh_px < 450 or (sh_px / area) < 0.08:
                 continue
         elif lbl == "metal_nut_scratch" and nut is not None:
             bcx, bcy = (ix1 + ix2) / 2.0, (iy1 + iy2) / 2.0
             br = float(np.hypot(bcx - nut["cx"], bcy - nut["cy"]) / min(h, w))
             fg_ov = float(nut["nut_mask"][iy1:iy2, ix1:ix2].sum()) / area
-            if br < 0.12 or fg_ov < 0.50:
+            if br < 0.12 or fg_ov < 0.20:
                 continue
             fg_in = nut["eroded_fg"][iy1:iy2, ix1:ix2]
             fg_cnt = int(fg_in.sum())
@@ -319,12 +362,18 @@ def my_filter(image, detections):
             scr_fr = float(nut["scraped_mask"][iy1:iy2, ix1:ix2].sum()) / fg_cnt
             gr_drop = nut["med_gr"] - float(np.percentile(nut["gr_tint"][iy1:iy2, ix1:ix2][fg_in], 15))
             sat_drop = nut["med_sat"] - float(np.percentile(nut["sat"][iy1:iy2, ix1:ix2][fg_in], 15))
-            if d["score"] >= 0.055:
+            # เส้นโค้งหลักฐานแบบขั้นบันได (คะแนน OWLv2 สูงใช้หลักฐานผิวเคลือบหลุดปกติ คะแนนต่ำต้องเห็นเนื้อเหล็กหลุดชัดมาก)
+            if d["score"] >= 0.072:
+                if scr_fr < 0.04 or gr_drop < 4.0 or sat_drop < 11.0:
+                    continue
+            elif d["score"] >= 0.055:
                 if scr_fr < 0.08 or gr_drop < 5.5 or sat_drop < 10.5:
                     continue
-            else:
-                # คะแนน OWLv2 ปานกลาง (0.042-0.055): ต้องเห็นร่องรอยสีเคลือบหลุดชัดเจนกว่าปกติ
+            elif d["score"] >= 0.042:
                 if scr_fr < 0.11 or gr_drop < 7.5 or sat_drop < 13.0:
+                    continue
+            else:
+                if scr_fr < 0.25 or gr_drop < 9.0 or sat_drop < 15.0:
                     continue
         elif is_hazelnut and hz is not None:
             if lbl == "hazelnut_print":
@@ -344,9 +393,9 @@ def my_filter(image, detections):
             min_in = int(gray[iy1:iy2, ix1:ix2][in_crop].min())
 
             if lbl == "hazelnut_cut":
-                # รอยบาก/รอยตัด: คมชัด (g95 สูง) เผยเนื้อในเปลือกสว่าง ไม่ใช่หลุมดำ/ฐานมืด (dfrac ต่ำ)
+                # รอยบาก/รอยตัด: คมชัด เผยเนื้อในเปลือกสว่าง ไม่ใช่หลุมดำ (dfrac<=0.03)
                 # และมีทิศทางเส้นชัดเจนตาม 2D Structure Tensor Coherence (แยกออกจากขั้วเมล็ดหยาบ/รูกลม)
-                if dfrac > 0.03 or g95 < 58.0 or size > 0.23:
+                if dfrac > 0.03 or size > 0.23:
                     continue
                 cgx = hz["gx"][iy1:iy2, ix1:ix2]
                 cgy = hz["gy"][iy1:iy2, ix1:ix2]
@@ -354,12 +403,59 @@ def my_filter(image, detections):
                 jyy = float((cgy * cgy).mean())
                 jxy = float((cgx * cgy).mean())
                 coherence = float(np.hypot(jxx - jyy, 2.0 * jxy) / (jxx + jyy + 1e-6))
-                if coherence < 0.235:
-                    continue
+                if d["score"] >= 0.35:
+                    if g95 < 38.0 or coherence < 0.235:
+                        continue
+                elif d["score"] >= 0.16:
+                    if g95 < 58.0 or coherence < 0.235:
+                        continue
+                else:
+                    # คะแนนปานกลาง (0.10-0.16): ต้องเป็นรอยกรีดคมและมีทิศทางเส้นชัดเจนมาก
+                    if g95 < 120.0 or coherence < 0.40:
+                        continue
             elif lbl == "hazelnut_hole":
-                # รูเจาะ: ทรงค่อนข้างกลม (aspect <= 1.65) มีความมืดลึกข้างในและขอบคม
-                if aspect > 1.65 or dpx < 400 or min_in > 26 or g95 < 50.0:
+                # รูเจาะ: Donut contrast (ขอบรอบกรอบสว่างกว่าหลุมกลางกรอบชัดเจน bMed - cMin >= 42)
+                # และเป็นลักษณะกลม/ไม่เป็นเส้นตรง (Structure Tensor coherence <= 0.28)
+                cy1, cy2 = iy1 + bh // 4, max(iy1 + bh // 4 + 1, iy2 - bh // 4)
+                cx1, cx2 = ix1 + bw // 4, max(ix1 + bw // 4 + 1, ix2 - bw // 4)
+                c_min = int(gray[cy1:cy2, cx1:cx2].min())
+                bmask_box = np.ones((bh, bw), dtype=bool)
+                if bh >= 5 and bw >= 5:
+                    bmask_box[bh // 5:bh - bh // 5, bw // 5:bw - bw // 5] = False
+                b_med = float(np.median(gray[iy1:iy2, ix1:ix2][bmask_box]))
+                donut = b_med - c_min
+
+                cgx = hz["gx"][iy1:iy2, ix1:ix2]
+                cgy = hz["gy"][iy1:iy2, ix1:ix2]
+                jxx = float((cgx * cgx).mean())
+                jyy = float((cgy * cgy).mean())
+                jxy = float((cgx * cgy).mean())
+                coherence = float(np.hypot(jxx - jyy, 2.0 * jxy) / (jxx + jyy + 1e-6))
+
+                if coherence > 0.28 or g95 < 50.0 or donut < 42.0:
                     continue
+                is_pinhole = (size < 0.005) and (g95 >= 150.0) and (donut >= 80.0)
+                if d["score"] >= 0.36:
+                    if aspect <= 1.65 and (is_pinhole or (dpx >= 400 and min_in <= 26)):
+                        hole_direct.append((d["score"], d))
+                elif 0.05 <= size <= 0.18 and dpx >= 400 and min_in <= 26 and aspect <= 2.5:
+                    # กรอบใหญ่ที่ครอบรูเจาะ + รอยร้าวรอบรู: ต้องมีกรอบรูเจาะแน่นคะแนนสูงซ้อนอยู่ข้างใน >= 70%
+                    has_inner = False
+                    for hd in hz_tight_holes:
+                        hx1, hy1, hx2, hy2 = hd["box"]
+                        h_area = max(1.0, (hx2 - hx1) * (hy2 - hy1))
+                        iw = max(0.0, min(x2, hx2) - max(x1, hx1))
+                        ih = max(0.0, min(y2, hy2) - max(y1, hy1))
+                        if (iw * ih) / h_area >= 0.70 and h_area < 0.55 * area:
+                            # ต้องมั่นใจว่ากรอบรูด้านในมีลักษณะรูเจาะจริง (ไม่ใช่ crack ที่ dpx ต่ำ)
+                            hix1, hiy1 = max(0, int(round(hx1))), max(0, int(round(hy1)))
+                            hix2, hiy2 = min(w, int(round(hx2))), min(h, int(round(hy2)))
+                            if int(hz["dark_in"][hiy1:hiy2, hix1:hix2].sum()) >= 350:
+                                has_inner = True
+                                break
+                    if has_inner:
+                        hole_outer.append((d["score"], d))
+                continue
             elif lbl == "hazelnut_crack":
                 # เปลือกแตก: อยู่บนตัวเมล็ด (nov สูง) มีขอบรอยแตกคมชัดและเงาแตกลึก (ตัดเปลือกเรียบปกติ)
                 if nov < 0.88 or g95 < 54.0 or gmn < 16.0 or min_in > 26 or aspect > 2.2:
@@ -371,34 +467,71 @@ def my_filter(image, detections):
             in_hole = bot["hole"][iy1:iy2, ix1:ix2]
             hole_ov = float(in_hole.sum()) / area
             box_hole_p99 = float(np.percentile(gray[iy1:iy2, ix1:ix2][in_hole], 99)) if in_hole.sum() > 20 else 0.0
+            sym_p95 = float(np.percentile(bot["sym_inner"][iy1:iy2, ix1:ix2], 95))
+            ang_idx = int(round((np.arctan2(bcy - bot["cy"], bcx - bot["cx"]) % (2 * np.pi)) / (2 * np.pi) * 72)) % 72
+            local_p90 = max(float(bot["dev_p90"][(ang_idx + k) % 72]) for k in (-2, -1, 0, 1, 2))
+            local_in90 = max(float(bot["in_p90"][(ang_idx + k) % 72]) for k in (-2, -1, 0, 1, 2))
 
-            if lbl == "bottle_contamination":
-                if not (bot["hole_contam"] or box_hole_p99 >= 58.0):
+            if lbl == "bottle_broken_large":
+                # ปากแตกใหญ่: ความไม่สมมาตรรุนแรง (max_p90>=65, nM12>=5, nP35>=3) + คะแนนนำ localized broken_small ชัดเจน
+                if not bot["severe_rim"] or glint_px < 100 or (d["score"] - bs_local_max) < 0.18:
                     continue
-                if hole_ov < 0.12 and box_hole_p99 < 58.0:
-                    continue
-            elif lbl == "bottle_broken_large":
-                if bot["hole_contam"] or not bot["rim_broken"]:
-                    continue
-                # ปากแตกใหญ่: ไม่สมมาตรหลายมุม + มีประกายรอยแตก + คะแนนนำ localized broken_small ชัดเจน (>= 0.21)
-                if bot["anom_sectors"] < 8 or glint_px < 100 or (d["score"] - bs_local_max) < 0.21:
-                    continue
+                bl_cands.append((d["score"], d))
+                continue
+            elif lbl == "bottle_contamination":
+                # สิ่งปนเปื้อนในขวด: (1) ช่องกลางขวดขุ่น/เปลี่ยนสีชัดเจน หรือ (2) วัตถุแปลกปลอม/เส้นใยบนผนังด้านใน (ไม่แตกใหญ่)
+                is_core_c = bot["core_contam"] and (hole_ov >= 0.10 or box_hole_p99 >= 58.0)
+                is_stick_c = (box_hole_p99 >= 58.0) and (sym_p95 >= 40.0)
+                is_wall_c = (not bot["severe_rim"]) and bot["any_rim_anom"] and (bot["max_p90"] < 55.0) and (hole_ov >= 0.10) and (brn <= 0.62) and (sym_p95 >= 15.0) and (glint_px < 100) and (d["score"] >= 0.05)
+                if is_core_c or is_stick_c or is_wall_c:
+                    # จัดอันดับด้วยคะแนน OWLv2 x สัญญาณความไม่สมมาตรภายในกรอบ (เลือกกรอบที่ตรงตัวสิ่งปนเปื้อนที่สุด)
+                    rank_val = d["score"] * (10.0 + sym_p95)
+                    contam_cands.append((rank_val, d))
+                continue
             elif lbl == "bottle_broken_small":
-                if bot["hole_contam"] or not bot["rim_broken"]:
+                # ปากขวดบิ่นเล็ก: ตรวจจากสมมาตร p90 บนวงขอบปากขวด/ริมใน (ไม่ถูกเฉลี่ยหายเมื่อบิ่นเล็ก)
+                if bot["core_contam"] or not bot["any_rim_anom"]:
                     continue
                 if brn < 0.25 or brn > 0.78:
                     continue
-                # ตรวจสอบว่ามีประกายรอยบิ่น หรือมีความไม่สมมาตรของขอบปากขวดตรงมุมของกรอบนี้จริง
-                ang_idx = int(round((np.arctan2(bcy - bot["cy"], bcx - bot["cx"]) % (2 * np.pi)) / (2 * np.pi) * 72)) % 72
-                local_dev = max(float(bot["dev"][(ang_idx + k) % 72]) for k in (-2, -1, 0, 1, 2))
-                if glint_px < 60 and local_dev < 24.0:
+                if glint_px < 60 and local_p90 < 30.0 and local_in90 < 19.3:
                     continue
+                bs_cands.append((d["score"], d))
+                continue
         keep.append(d)
+
+    # รวมผลของหมวดขวดอย่างมีลำดับชั้นตามฟิสิกส์ (ไม่ซ้อนทับกันมั่ว)
+    if is_bottle:
+        if bl_cands:
+            bl_cands.sort(key=lambda x: x[0], reverse=True)
+            keep.append(bl_cands[0][1])
+        elif contam_cands:
+            contam_cands.sort(key=lambda x: x[0], reverse=True)
+            keep.append(contam_cands[0][1])
+        elif bs_cands:
+            bs_cands.sort(key=lambda x: x[0], reverse=True)
+            keep.append(bs_cands[0][1])
 
     if print_cands:
         print_cands.sort(key=lambda x: x[0], reverse=True)
         # หากมีหมึกพิมพ์สีขาวชัดเจน เก็บเฉพาะกรอบหมึกพิมพ์ (ไม่ให้ทักรอยขาวเป็นรอยตัด/แตกซ้ำ)
         keep = [print_cands[0][1]]
+
+    # สำหรับรูเจาะเฮเซลนัท: หากมีรูเจาะชัด ถ้ามีกรอบนอกครอบรู+รอยร้าวรอบรู (เมื่อรูเจาะหลัก score < 0.55) ให้ใช้กรอบครอบนั้น
+    if is_hazelnut and not print_cands:
+        chosen_hole = None
+        best_direct_sc = max((x[0] for x in hole_direct), default=0.0)
+        if hole_direct and best_direct_sc >= 0.55:
+            hole_direct.sort(key=lambda x: x[0], reverse=True)
+            chosen_hole = hole_direct[0][1]
+        elif hole_outer:
+            hole_outer.sort(key=lambda x: x[0], reverse=True)
+            chosen_hole = hole_outer[0][1]
+        elif hole_direct:
+            hole_direct.sort(key=lambda x: x[0], reverse=True)
+            chosen_hole = hole_direct[0][1]
+        if chosen_hole is not None:
+            keep.append(chosen_hole)
 
     # ลดกรอบซ้ำข้ามคลาสบนเฮเซลนัท: หากจุดเดียวกันชัดว่าเป็นรูเจาะหรือรอยตัดที่ทรงยาว/คะแนนสูงกว่า ให้ตัด crack ซ้อนทิ้ง
     if is_hazelnut and not print_cands:
@@ -408,13 +541,23 @@ def my_filter(image, detections):
             filtered_hz = []
             for d in keep:
                 if d["label"] == "hazelnut_crack":
-                    if any(iou(d["box"], h_box["box"]) > 0.45 for h_box in holes):
+                    def _ov_any(box_a, boxes_b):
+                        ax1, ay1, ax2, ay2 = box_a
+                        aa = max(1.0, (ax2 - ax1) * (ay2 - ay1))
+                        for b in boxes_b:
+                            bx1, by1, bx2, by2 = b["box"]
+                            ba = max(1.0, (bx2 - bx1) * (by2 - by1))
+                            iw = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+                            ih = max(0.0, min(ay2, by2) - max(ay1, by1))
+                            if max(iou(box_a, b["box"]), (iw * ih) / min(aa, ba)) > 0.45:
+                                return True
+                        return False
+                    if _ov_any(d["box"], holes):
                         continue
                     def _cut_beats(c_box):
                         cx1, cy1, cx2, cy2 = c_box["box"]
                         cw, ch = max(1.0, cx2 - cx1), max(1.0, cy2 - cy1)
                         c_asp = max(cw, ch) / min(cw, ch)
-                        # ตรวจสอบทั้ง IoU และสัดส่วนการซ้อนทับในกรอบเล็ก (containment)
                         dx1, dy1, dx2, dy2 = d["box"]
                         iw = max(0.0, min(dx2, cx2) - max(dx1, cx1))
                         ih = max(0.0, min(dy2, cy2) - max(dy1, cy1))
