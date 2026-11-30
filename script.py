@@ -904,72 +904,21 @@ def my_filter(image, detections):
     return final[:MAX_BOXES]
 
 
-DRAW_COLORS = {
-    "bottle_broken_large":  (255, 90, 70),
-    "bottle_broken_small":  (255, 165, 50),
-    "bottle_contamination": (195, 110, 255),
-    "hazelnut_crack":       (255, 120, 55),
-    "hazelnut_cut":         (0, 220, 195),
-    "hazelnut_hole":        (240, 240, 255),
-    "hazelnut_print":       (150, 165, 255),
-    "metal_nut_bent":       (255, 80, 155),
-    "metal_nut_color":      (55, 200, 255),
-    "metal_nut_flip":       (255, 215, 45),
-    "metal_nut_scratch":    (120, 245, 120),
-}
-
-
 def my_draw(image, found, answers):
-    """วาดผลลัพธ์สไตล์เครื่อง QC โรงงาน (OK/NG badge + ป้ายชื่อ + แถบสรุปด้านล่าง)
+    """วาดผลลัพธ์ด้วย OpenCV แล้วคืนภาพ (RGB)
     found : กรอบที่เก็บไว้    answers : คำตอบ (มีเฉพาะชุดฝึก)
     """
     img = image.copy()
-    h, w = img.shape[:2]
-    t = max(2, h // 300)
-    F = cv2.FONT_HERSHEY_SIMPLEX
-
-    # 1) กรอบเฉลย (ชุดฝึก): เส้นขาวบาง + เส้นเขียว
-    for a in answers:
+    t = max(2, img.shape[0] // 300)                  # ความหนาเส้นตามขนาดภาพ
+    for a in answers:                                # คำตอบ: เส้นขาวทับเส้นเขียว
         x1, y1, x2, y2 = map(int, a["box"])
         cv2.rectangle(img, (x1, y1), (x2, y2), (255, 255, 255), t + 2)
         cv2.rectangle(img, (x1, y1), (x2, y2), (40, 200, 120), t)
-
-    # 2) กรอบที่ OWLv2 + my_filter คัดไว้ พร้อมป้ายชื่อและคะแนน
-    for d in found:
+    for d in found:                                  # ที่หาเจอ: กรอบส้ม + ชื่อ + คะแนน
         x1, y1, x2, y2 = map(int, d["box"])
-        color = DRAW_COLORS.get(d["label"], (255, 140, 0))
+        color = (255, 140, 0)                        # (R, G, B)
         cv2.rectangle(img, (x1, y1), (x2, y2), color, t + 1)
-        short_lbl = d["label"].replace("bottle_", "").replace("hazelnut_", "").replace("metal_nut_", "")
-        text = f'{short_lbl} {d["score"]:.2f}'
-        fs = max(0.55, t / 3.2)
-        (tw, th), _ = cv2.getTextSize(text, F, fs, 2)
-        ty = max(th + 10, y1)
-        tx = min(max(0, x1), max(0, w - tw - 10))
-        cv2.rectangle(img, (tx, ty - th - 10), (tx + tw + 10, ty), color, -1)
-        cv2.putText(img, text, (tx + 5, ty - 5), F, fs, (15, 15, 15), 2, cv2.LINE_AA)
-
-    # 3) ไฟสถานะ OK / NG มุมขวาบน
-    ok = len(found) == 0
-    badge_color = (40, 195, 95) if ok else (225, 45, 45)
-    r = max(22, w // 18)
-    c = (w - r - 14, r + 14)
-    cv2.circle(img, c, r + 4, (255, 255, 255), -1)
-    cv2.circle(img, c, r, badge_color, -1)
-    btxt = "OK" if ok else "NG"
-    bfs = r / 28.0
-    (btw, bth), _ = cv2.getTextSize(btxt, F, bfs, 3)
-    cv2.putText(img, btxt, (c[0] - btw // 2, c[1] + bth // 2),
-                F, bfs, (255, 255, 255), 3, cv2.LINE_AA)
-
-    # 4) แถบสรุปผลด้านล่าง
-    bar = max(36, h // 15)
-    cv2.rectangle(img, (0, h - bar), (w, h), (22, 22, 26), -1)
-    if ok:
-        summary = "QC PASS | 0 defects"
-        scolor = (80, 220, 120)
-    else:
-        names = sorted({d["label"].replace("bottle_", "").replace("hazelnut_", "").replace("metal_nut_", "") for d in found})
-        summary = f"QC REJECT | {len(found)} defect(s): " + ", ".join(names)
-        scolor = (255, 210, 70)
-    cv2.putText(img, summary, (14, h - bar // 3), F, max(0.55, bar / 52.0), scolor, 2, cv2.LINE_AA)
+        text = d["label"].split("_")[-1] + f' {d["score"]:.2f}'
+        cv2.putText(img, text, (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX,
+                    t / 3, color, max(1, t // 2), cv2.LINE_AA)
     return img
